@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AISC 서빙 전략 지도</title>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+KR:wght@400;500;700&family=IBM+Plex+Mono:wght@500&display=swap" rel="stylesheet">
+<style>
+:root{
+  /* layout: one scrolling column of numbered sections; each section = one question the reader has */
+  --bg:#f4f6f3; --ink:#1b2a22; --muted:#5c6b63; --card:#ffffff; --line:#d9e0db;
+  --accent:#0f6e56; --accent-soft:#dcefe7;
+  --good:#1a7f4b; --warn:#b26a00; --bad:#b3261e; --todo:#6b7280;
+  --display:"IBM Plex Sans KR",system-ui,sans-serif; --mono:"IBM Plex Mono",ui-monospace,monospace;
+}
+@media (prefers-color-scheme: dark){ :root:not([data-theme="light"]){ --bg:#121a16; --ink:#e6ece8; --muted:#9fb0a7; --card:#1b2621; --line:#2c3a33; --accent:#4cc39a; --accent-soft:#1d3a30; --good:#4cc39a; --warn:#e0a24a; --bad:#ef7b74; --todo:#8b949e; color-scheme:dark; } }
+:root[data-theme="dark"]{ --bg:#121a16; --ink:#e6ece8; --muted:#9fb0a7; --card:#1b2621; --line:#2c3a33; --accent:#4cc39a; --accent-soft:#1d3a30; --good:#4cc39a; --warn:#e0a24a; --bad:#ef7b74; --todo:#8b949e; color-scheme:dark; }
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--display);line-height:1.5}
+main{max-width:1080px;margin:0 auto;padding:32px 20px 64px;display:grid;gap:28px}
+h1{font-size:30px;margin:0 0 4px;text-wrap:balance}
+h2{font-size:20px;margin:0 0 12px;display:flex;align-items:center;gap:10px;text-wrap:balance}
+h2 .n{font-family:var(--mono);font-size:13px;background:var(--accent);color:#fff;border-radius:6px;padding:2px 8px}
+p{margin:0}
+.sub{color:var(--muted);font-size:15px}
+section{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px}
+.grid{display:grid;gap:12px}
+.g3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media (max-width:720px){.g3,.g2{grid-template-columns:1fr}}
+.tile{border:1px solid var(--line);border-radius:10px;padding:14px;display:grid;gap:4px}
+.tile b{font-size:15px}
+.tile .v{font-family:var(--mono);font-size:26px;font-variant-numeric:tabular-nums}
+.pill{display:inline-block;font-size:12px;font-weight:500;border-radius:999px;padding:2px 10px;color:#fff;white-space:nowrap}
+.ok{background:var(--good)} .warn{background:var(--warn)} .bad{background:var(--bad)} .todo{background:var(--todo)} .run{background:var(--accent)}
+.formula{font-family:var(--mono);font-size:15px;background:var(--accent-soft);border-radius:8px;padding:10px 14px;display:inline-block}
+/* memory bar */
+.bar{display:flex;height:40px;border-radius:8px;overflow:hidden;border:1px solid var(--line);font-size:13px;font-weight:500}
+.bar div{display:flex;align-items:center;justify-content:center;color:#fff;white-space:nowrap;overflow:hidden;min-width:0}
+.legend{display:flex;flex-wrap:wrap;gap:14px;font-size:13px;color:var(--muted);margin-top:8px}
+.legend i{display:inline-block;width:12px;height:12px;border-radius:3px;vertical-align:-2px;margin-right:5px}
+/* flow */
+.flow{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+@media (max-width:720px){.flow{grid-template-columns:1fr}}
+.step{border:1px solid var(--line);border-radius:10px;padding:12px;position:relative}
+.step b{display:block;margin-bottom:4px}
+.step small{color:var(--muted);display:block}
+.step .issue{margin-top:8px;font-size:13px;border-left:3px solid var(--bad);padding-left:8px}
+/* stress chart */
+.rows{display:grid;gap:8px;font-size:14px}
+.row{display:grid;grid-template-columns:120px 1fr 110px;gap:10px;align-items:center}
+.track{height:18px;background:var(--accent-soft);border-radius:4px;position:relative;overflow:hidden}
+.track span{position:absolute;left:0;top:0;bottom:0;background:var(--accent);border-radius:4px}
+.track .lim{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--bad)}
+.row .r{font-family:var(--mono);font-variant-numeric:tabular-nums;text-align:right}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:500;font-size:13px}
+td.m{font-family:var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+.foot{color:var(--muted);font-size:13px}
+.lever{border:1px solid var(--line);border-radius:10px;padding:12px;display:grid;gap:6px}
+.lever header{display:flex;justify-content:space-between;gap:8px;align-items:center}
+.lever header b{font-size:15px}
+.lever .why{font-size:13px;color:var(--muted)}
+.lever .gain{font-size:13px}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>AISC 26/27 서빙 전략 지도</h1>
+    <p class="sub">Qwen3.5-9B를 A100 한 장, GPU 메모리 24GiB 안에서 “규칙을 다 지키면서 가장 빨리” 서비스하기 · 2026-12-05 02:30 기준</p>
+  </header>
+
+  <section>
+    <h2><span class="n">1</span>순위는 이렇게 매겨진다</h2>
+    <p class="formula">QPS = 성공한 요청 수 ÷ (첫 요청부터 마지막 응답까지 걸린 시간)</p>
+    <p class="sub" style="margin:10px 0 14px">단, 아래 세 조건을 모두 통과한 팀끼리만 비교한다. 하나라도 어기면 그 제출은 무효.</p>
+    <div class="grid g3">
+      <div class="tile"><span class="pill ok">조건 1</span><b>에러 0건</b><p class="sub">HTTP 오류·타임아웃·OOM 어느 하나도 안 됨. 요청이 모델 최대 길이보다 길어 거절돼도 에러.</p></div>
+      <div class="tile"><span class="pill ok">조건 2</span><b>정확도</b><p class="sub">ROUGE-Lsum 평균이 기준(A100·BF16)의 95% 이상, 그리고 <b>요청 하나하나</b>가 60% 이상.</p></div>
+      <div class="tile"><span class="pill warn">조건 3</span><b>응답 속도 (SLO)</b><p class="sub">첫 글자 시간(TTFT)과 글자당 시간(TPOT)이 각각 기준 시스템 단독 실행의 10배 이내. <b>요청별로 판정</b>(주최측 Q&amp;A 확인).</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="n">2</span>GPU 24GiB를 어떻게 나눠 쓰고 있나</h2>
+    <div class="bar">
+      <div style="flex:14.81;background:#2f5d50">모델 가중치 14.8</div>
+      <div style="flex:5.5;background:var(--accent)">KV 메모장 5.5</div>
+      <div style="flex:1.9;background:#7a8f87">연산 공간 ~1.9</div>
+      <div style="flex:1.8;background:#c3ccc7;color:#1b2a22">여유 ~1.8</div>
+    </div>
+    <div class="legend"><span><i style="background:#2f5d50"></i>가중치 BF16 (임베딩 표 1.9GiB는 CPU로 옮겨 절약)</span><span><i style="background:var(--accent)"></i>KV cache FP8 = 35만 토큰 ≈ 책 2권</span><span><i style="background:#7a8f87"></i>활성값·CUDA graph·컨텍스트</span></div>
+    <p class="sub" style="margin-top:12px">처음엔 가중치 16.7 + KV 3.6(책 1권)이었다. 임베딩 표를 CPU 고정 메모리로 옮기고 KV를 FP8로 압축해 책 2권이 동시에 들어가게 했고, 정확도는 BF16 기준과 같음을 확인했다(비율 1.003~1.008).</p>
+  </section>
+
+  <section>
+    <h2><span class="n">3</span>요청 하나가 지나가는 길과 병목</h2>
+    <div class="flow">
+      <div class="step"><b>① 도착·입장</b><small>평균 10초마다 1건, 같은 책 6문제가 1분 안에 몰려옴</small><div class="issue">부하가 샘플의 2배면 줄이 쌓여 TTFT 11× (SLO 초과)</div></div>
+      <div class="step"><b>② 책 읽기 (prefill)</b><small>7만~26만 토큰. A100에서 책 1권 15~35초. 시간의 대부분</small><div class="issue">청크가 Mamba 블록(1088)에 정렬돼야 함. 2048로 주면 실제론 1088만 처리</div></div>
+      <div class="step"><b>③ 메모장 재사용 (prefix cache)</b><small>같은 책 6문제 중 5개는 책을 다시 읽지 않음 (적중 83% = 5/6)</small><div class="issue">책이 3권째 오면 1권을 버려야 함 → 호스트 메모리(64GiB) 보관으로 해결, 0.1초에 복구</div></div>
+      <div class="step"><b>④ 답 쓰기 (decode)</b><small>요약 1200토큰 ≈ 20초, 짧은 답 4~50토큰</small><div class="issue"><b>핵심 위험이었음:</b> 옆에서 책 읽기 스텝이 돌면 글자당 지연이 10.5×까지. MTP + 디코드 보호로 5.3×로 내림</div></div>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="n">4</span>지금 성적 — cand4 (로컬 3090, A100 부하로 환산)</h2>
+    <div class="rows">
+      <div class="row"><span>부하 1× (샘플)</span><div class="track"><span style="width:100%"></span></div><span class="r">0.108 / 0.108 <span class="pill ok">TTFT 4.8× · TPOT 5.3×</span></span></div>
+      <div class="row"><span>책 섞어 보내기 (S4)</span><div class="track"><span style="width:100%"></span></div><span class="r">0.108 <span class="pill ok">TPOT 2.5×</span></span></div>
+      <div class="row"><span>긴 책 4권 (S5, 최대 227k)</span><div class="track"><span style="width:80%"></span></div><span class="r">0.087 <span class="pill ok">에러 0 · TPOT 6.3×</span></span></div>
+      <div class="row"><span>부하 2×</span><div class="track"><span style="width:69%"></span></div><span class="r">0.075 <span class="pill warn">TTFT 10.9× (cand3 9.6×)</span></span></div>
+    </div>
+    <p class="foot" style="margin-top:10px">막대 = 정규화 QPS, 끝 = 이론 상한 0.108 (요청 도착 속도가 정하는 한계). 샘플 부하와 책 섞기에서는 상한에 닿았고, 처음 10.5×였던 <b>TPOT 최악값은 5.3×</b>로 내려와 여유가 생겼다. 다만 부하 2×에서는 TTFT가 경계선(MTP가 KV 0.5GiB를 먹어 동시에 들고 있는 책이 줄어든 탓)이라 다음 과제다. 정확도 비율 1.005~1.007, 에러 0, 피크 GPU 23.35GiB.</p>
+  </section>
+
+  <section>
+    <h2><span class="n">5</span>전략 레버 — 무엇을 왜 하나</h2>
+    <div class="grid g2">
+      <div class="lever"><header><b>최대 길이 262144</b><span class="pill ok">적용</span></header><p class="why">데이터셋 103권 중 11권이 212k~262k 토큰. 212k 한도면 거절 → 에러 → 실격.</p><p class="gain">효과: 실격 위험 제거. 긴 책 4권 시나리오(최대 227k) 에러 0 확인.</p></div>
+      <div class="lever"><header><b>임베딩 표 CPU 보관 + FP8 KV</b><span class="pill ok">적용</span></header><p class="why">GPU 1.9GiB 확보, KV 2배 → 책 2권 동시 처리. 주최측이 “임베딩 CPU 보관”과 “KV 양자화·CPU offload”를 허용 항목으로 명시.</p><p class="gain">효과: QPS +18% (0.043 → 0.051, 로컬).</p></div>
+      <div class="lever"><header><b>MTP speculative decoding</b><span class="pill ok">적용 (cand4)</span></header><p class="why">체크포인트에 든 MTP 헤드로 스텝당 ~2토큰. 기준값(주최측 베이스라인)은 고정이라 우리 TPOT만 절반 → SLO 여유 2배. 주최측 허용 확인.</p><p class="gain">측정: TPOT 평균 136 → 66ms, 최악 6.8× → 5.3×, 정확도 동일(1.005). 비용: KV 5.5 → 5.0GiB.</p></div>
+      <div class="lever"><header><b>디코드 보호 (prefill-schedule-interval 2 + 플러그인)</b><span class="pill ok">적용</span></header><p class="why">책 읽기 스텝과 답만 쓰는 스텝을 번갈아 → 글자당 대기가 줄어듦. vLLM 기본은 줄이 쌓이면 이 기능을 꺼버려서(측정: 효과 0) 플러그인으로 항상 켜둠.</p><p class="gain">측정: TPOT 최악 10.7× → 6.5×, TTFT 4.5× → 4.0×, QPS 변화 없음.</p></div>
+      <div class="lever"><header><b>청크 2176 (= Mamba 블록 1088 × 2)</b><span class="pill ok">적용</span></header><p class="why">2048은 정렬 때문에 1088만 처리되어 예산 절반 낭비. 배수로 맞추면 스텝 수가 줄어 책 읽기가 빨라짐. 단 TPOT와 상충.</p><p class="gain">2176: TTFT −8%, TPOT 변화 없음. 3264는 TPOT 18.9×로 기각.</p></div>
+      <div class="lever"><header><b>호스트 KV 보관 (CPU offload 64GiB)</b><span class="pill ok">적용</span></header><p class="why">GPU에서 밀려난 책 메모장을 RAM에 두고 0.1초에 복구 (다시 읽으면 30초). 규칙에 명시 허용. vLLM이 Mamba 상태도 함께 옮김을 소스로 확인.</p><p class="gain">측정: 책 섞기(S4)에서 기본 설정은 타임아웃 4건·0.032 → 에러 0·0.108 (호스트 적중 75%). 단독 사용 시 1회 크래시 → 캐시 우선 입장과 함께 쓰면 7회 연속 무사.</p></div>
+      <div class="lever"><header><b>캐시 우선 입장 (cache-aware-admission-window 16)</b><span class="pill ok">적용</span></header><p class="why">이미 메모장이 있는 책의 질문을 새 책보다 먼저 들여보내, 아직 형제 질문이 남은 책을 쫓아내지 않음 (SGLang·Preble 아이디어, vLLM 내장).</p><p class="gain">측정: 적중률 유지, 호스트 보관과 조합 시 크래시 없음.</p></div>
+      <div class="lever"><header><b>기각한 것들</b><span class="pill bad">안 함</span></header><p class="why">KV 2~4bit 압축(요약 ROUGE −3~15%, 60% 규칙 위험) · 부분 KV attention(출력이 바뀜) · 선점 스케줄링(선점 = 20만 토큰 재계산) · cascade attention(vLLM 0.34에서 제거) · BF16 KV(262144 토큰 1건에 8.1GiB → 24GiB 한도에 안 들어감) · 디코드 전용 작은 청크 512(블록보다 작아 느린 경로, 처리량 붕괴).</p></div>
+    </div>
+  </section>
+
+  <section>
+    <h2><span class="n">6</span>실험 큐와 판단 기준</h2>
+    <table>
+      <thead><tr><th>#</th><th>실험</th><th>보는 것</th><th>상태</th></tr></thead>
+      <tbody>
+        <tr><td class="m">1</td><td>262144 기동 · 긴 책 S5</td><td>메모리, HTTP 400 없음</td><td><span class="pill ok">통과</span></td></tr>
+        <tr><td class="m">2</td><td>청크 2176 / 3264 vs 2048</td><td>QPS, TPOT 최악, 메모리 피크</td><td><span class="pill ok">2176 채택</span></td></tr>
+        <tr><td class="m">3</td><td>디코드 보호 (플러그인으로 강제)</td><td>TPOT 최악이 10× 아래로</td><td><span class="pill ok">6.5× 통과</span></td></tr>
+        <tr><td class="m">4</td><td>호스트 KV offload + 캐시 우선 입장</td><td>책 섞기 S4 에러 0, 크래시 없음</td><td><span class="pill ok">통과 (7회)</span></td></tr>
+        <tr><td class="m">5</td><td>MTP (+디코드 보호)</td><td>TPOT 절반, 정확도 동일, 메모리</td><td><span class="pill ok">5.3× 통과</span></td></tr>
+        <tr><td class="m">6</td><td>cand4 최종 검증: S4 · 이미지 무인자 S1·S5 · 단독 실행 → <b>1차 제출 v0.4.0 (12/5)</b></td><td>6회 모두 에러 0·크래시 0, 정확도 비율 0.99~1.01, TPOT 최악 2.5~6.3×</td><td><span class="pill ok">통과 · 제출</span></td></tr>
+        <tr><td class="m">7</td><td>2× 부하 TTFT 10.9× 해소: max-num-seqs 12 / KV 5.25GiB / MTP 없는 cand3 비교</td><td>2×에서 TTFT·TPOT 모두 ≤8×</td><td><span class="pill todo">다음</span></td></tr>
+        <tr><td class="m">8</td><td>버스트 S6 · 짧은 책 다수 S7</td><td>입장 제어 동작, TTFT 꼬리</td><td><span class="pill todo">예정</span></td></tr>
+        </tbody>
+    </table>
+    <p class="foot" style="margin-top:10px">판단 기준은 항상 같다: 에러 0, 정확도 비율 ≥0.95 &amp; 전 요청 ≥0.6, 요청별 TTFT·TPOT/단독 ≤10× (목표 ≤7×로 여유), 그다음에 QPS. 로컬 GPU는 과열로 클럭이 1/3이라 절대값 대신 같은 조건의 A/B 비교만 믿는다.</p>
+  </section>
+
+  <section>
+    <h2><span class="n">7</span>남은 위험</h2>
+    <table>
+      <thead><tr><th>위험</th><th>영향</th><th>대응</th></tr></thead>
+      <tbody>
+        <tr><td>출력이 4~6토큰인 요청의 TPOT 기준이 극단적으로 작을 수 있음</td><td>요청 1건 초과 → 무효</td><td>주최측은 하한·제외 없다고 답변 거절. MTP + 디코드 보호로 모든 디코드 간격 최소화</td></tr>
+        <tr><td>FP8 KV·MTP를 A100(sm80)에서 직접 검증 못 함, 피크 23.35GiB로 24GiB 한도에 근접</td><td>기동 실패·메모리 초과</td><td>BF16 KV는 불가(안 들어감). 첫 제출 피드백(오류 유형 회신)으로 확인, 실패 시 MTP 끈 cand3(피크 22.6GiB)로 재제출</td></tr>
+        <tr><td>호스트 KV offload가 드물게 FlashInfer 크래시(1/8회, 캐시 우선 입장 없을 때)</td><td>평가 중 서버 다운 → 전부 에러</td><td>캐시 우선 입장과 조합(7회 연속 무사) 유지, 매 실험마다 크래시 카운트 누적. 재현되면 offload 제거 버전으로 교체</td></tr>
+        <tr><td>숨은 부하가 샘플보다 훨씬 높을 수 있음</td><td>TTFT SLO 초과</td><td>2×·3× 부하 시나리오로 한계점 측정, 호스트 KV·입장 제어</td></tr>
+        <tr><td>로컬 3090 측정이 A100과 다름</td><td>잘못된 선택</td><td>부하 3배 늘려 환산, A/B는 연속 실행</td></tr>
+      </tbody>
+    </table>
+  </section>
+</main>
+</body>
+</html>

@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Submission defaults (see EXPERIMENTS.md "cand3"/"cand4" and DESIGN.md):
+#  - language model only (no vision tower); max-model-len 262144 = the model's full context (11 of the 103
+#    dataset books are 212k–262k tokens; a shorter limit would answer them with HTTP 400 = an eval error)
+#  - FP8 KV cache with a fixed pool (5.5 GiB ≈ 349k tokens; 5.0 GiB when the MTP head is loaded)
+#  - input embedding table kept in pinned host memory (aisc_patches AISC_EMBED_UVA), weights stay BF16
+#  - prefill chunk 2176 = 2 × the hybrid Mamba block (1088 tokens with FP8); sub-block chunks are slow
+#  - host KV offload (64 GiB of the 512 GiB container RAM) + cache-aware admission: siblings of a resident book
+#    are admitted first and evicted books are reloaded from host instead of re-prefilled
+#  - decode protection: prefill only every 2nd engine step (AISC_FORCE_PSI keeps it active under backlog)
+#  - MTP speculative decoding with the checkpoint's own MTP head (AISC_MTP=1, allowed by the organizers)
+# Any arguments passed to the container replace DEFAULT_ARGS (used for local experiments).
+export AISC_EMBED_UVA=${AISC_EMBED_UVA:-1}
+export AISC_FORCE_PSI=${AISC_FORCE_PSI:-1}
+AISC_MTP=${AISC_MTP:-1}
+if [[ $AISC_MTP == 1 ]]; then KV_DEFAULT=5368709120; else KV_DEFAULT=5905580032; fi
+DEFAULT_ARGS=(
+  --language-model-only
+  --max-model-len "${MAX_MODEL_LEN:-262144}"
+  --max-num-batched-tokens 2176
+  --max-cudagraph-capture-size 32
+  --max-num-seqs 16
+  --kv-cache-dtype fp8
+  --kv-cache-memory-bytes "${KV_CACHE_BYTES:-$KV_DEFAULT}"
+  --kv-offloading-backend native --kv-offloading-size "${KV_OFFLOAD_GIB:-64}"
+  --cache-aware-admission-window 16 --cache-aware-admission-threshold 0.0
+  --prefill-schedule-interval 2
+)
+if [[ $AISC_MTP == 1 ]]; then
+  DEFAULT_ARGS+=(--speculative-config '{"method":"mtp","num_speculative_tokens":1}')
+fi
+if [[ $# -eq 0 ]]; then set -- "${DEFAULT_ARGS[@]}"; fi
+
+# GPU budget: the evaluation caps GPU memory at 24GiB (weights included), regardless of the physical card size.
+# Use min(free now, GPU_BUDGET_GIB) minus a reserve, expressed as a fraction of total for vLLM.
+# (With --kv-cache-memory-bytes the KV pool is fixed and this only matters as a guard.)
+GPU_UTIL=$(python3 -c "
+import torch, os
+free, total = torch.cuda.mem_get_info()
+budget = min(free, float(os.environ.get('GPU_BUDGET_GIB', '24')) * 2**30)
+reserve = float(os.environ.get('GPU_RESERVE_GIB', '0.3')) * 2**30
+print(f'{(budget - reserve) / total:.4f}')")
+echo "[entrypoint] gpu_memory_utilization=$GPU_UTIL AISC_EMBED_UVA=$AISC_EMBED_UVA AISC_FORCE_PSI=$AISC_FORCE_PSI AISC_MTP=$AISC_MTP args: $* ${VLLM_EXTRA_ARGS:-}"
+# shellcheck disable=SC2086
+exec vllm serve "${MODEL_PATH:-/model}" \
+  --served-model-name "${SERVED_MODEL_NAME:-submission}" \
+  --host 0.0.0.0 --port "${PORT:-8000}" \
+  --gpu-memory-utilization "$GPU_UTIL" \
+  "$@" ${VLLM_EXTRA_ARGS:-}

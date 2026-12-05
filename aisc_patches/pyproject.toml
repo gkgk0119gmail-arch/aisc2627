@@ -1,0 +1,12 @@
+[project]
+name = "aisc-patches"
+version = "0.1.0"
+description = "vLLM runtime patches for AISC 26/27 (loaded as a vLLM general plugin)"
+requires-python = ">=3.10"
+
+[project.entry-points."vllm.general_plugins"]
+aisc_patches = "aisc_patches:register"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
