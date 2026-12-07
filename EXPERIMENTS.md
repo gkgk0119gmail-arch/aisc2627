@@ -176,3 +176,256 @@ Local is **about 1.4 GiB tighter than eval** (eval: 24 GiB cap; locally total 23
 
 **cand4 final verification passed** (S1, S2, S4 via args; S1, S5, single via the image with no arguments): 0 errors in 6/6 runs, no crash, accuracy ratio 0.989–1.007 with no request < 60 % of the reference, TPOT worst 2.5–6.3×, TTFT worst 4.6–4.8× on the sample. Submitted as `ghcr.io/gkgk0119gmail-arch/aisc2627:v0.4.0` (local image sha256:4cece6c4…, registry digest sha256:34b4e341…) on 2026-12-05 14:10 KST; the workflow created release v0.4.0 (= accepted by the submission pipeline). Organizers reply only on error; leaderboard from 2026-12-10.
 
+### 2× load (S2, k=1.5): is TTFT limited by KV / admission or by compute?
+
+| run | change vs cand4 | errors | norm req/s | TTFT mean/max s | TPOT mean/max ms | worst TTFT / TPOT | peak MiB |
+|---|---|---|---|---|---|---|---|
+| c3_S2_s1p5 | no MTP, KV 5.5 | 0 | 0.0766 | 262 / 385 | 176 / 489 | 9.6× / 6.7× | 22.6 G |
+| c4_S2_s1p5 | (cand4) | 0 | 0.0750 | 290 / 438 | 109 / 400 | 10.9× / 5.5× | 22.9 G |
+| c4_mns12_S2_s1p5 | `--max-num-seqs 12` | 0 | 0.0734 | 297 / 461 | 115 / 400 | 11.5× / 5.5× | 23291 |
+| c4_kv5p25_S2_s1p5 | KV 5.25 GiB | 0 | 0.0744 | 287 / 439 | 118 / 561 | 11.0× / 5.6× | 22614* |
+
+\* idle GPU 1.17 GiB during that run (another process), so the server peak is not comparable. Accuracy ratio 1.007 both, none < 60 %.
+
+**Conclusion**: neither fewer concurrent sequences nor more KV moves 2× load — all four runs sit at 0.073–0.077 req/s with TTFT max ≈ 385–460 s. At 2× the server is **prefill-compute-bound** (books arrive faster than they can be read); KV/admission are not the limiter. The only remaining lever for TTFT is prefill throughput per step → larger block-aligned chunk (3264 = 3 × 1088) now that MTP + forced PSI leave TPOT margin (5.5× vs the 18.9× seen with 3264 before those two). Queued: c4_b3264 S1 / S2.
+| c4_b3264_S1_s3 | chunk 3264 (S1, k=3) | 0 | 0.1082 (=) | 49 / 202 (cand4 50 / 193) | 68 / 482 (cand4 66 / 382) | 5.0× / 6.6× (cand4 4.8× / 5.3×) | 23024 |
+
+- 3264 at 1× load: no TTFT gain (mean 49 vs 50 s), TPOT worst 5.3× → 6.6×, acc ratio 0.995. Decision waits for the 2× run (c4_b3264_S2_s1p5, running).
+| c4_b3264_S2_s1p5 | chunk 3264 (S2 2×, k=1.5) | 0 | 0.0760 (cand4 0.0750) | 278 / 424 (cand4 290 / 438) | 140 / 576 (cand4 109 / 400) | 10.6× / 6.5× (cand4 10.9× / 5.5×) | 23044 |
+
+- **3264 rejected (final)**: at 2× TTFT −4 % (below the 5 % bar) for TPOT worst +1.0× and acc ratio 0.993. Keep 2176. The 2× TTFT wall is the GPU's prefill rate itself; on the eval A100 the same wall sits at ~2× the sample load, which the sample shape (0.1 req/s) does not reach.
+
+### Robustness scenarios on the cand4 image (no args)
+
+| run | scenario | errors | norm req/s | acc (ratio) | TTFT mean/max s | TPOT mean/max ms | worst TTFT / TPOT | peak MiB |
+|---|---|---|---|---|---|---|---|---|
+| c4img_S6_burst12_s3 | S6: 12 requests at t=0, then Poisson | 0 | 0.1082 | 0.851 (1.005) | 71 / 321 | 62 / 420 | 8.0× / 5.8× | 22802 |
+
+- Burst of 12 (2 whole books at once): the last of the burst waits 321 s (8.0× its solo TTFT) — still within 10×; TPOT unaffected. Admission (cache-aware window) keeps siblings together, no crash (offload clean run #11).
+| c4img_S7_short15_s3 | S7: 15 books ≤ 89k tok, rate 0.2 (2× arrivals), 90 req | 0 | **0.2156** (= arrival ceiling) | 0.874 | 32 / 102 | 99 / 471 | 2.6× / 4.0× | 23074 |
+
+- Short books at twice the arrival rate run at the ceiling with wide SLO margin (hit rate 81.5 %). So the 2× wall measured on S2 is specifically about *long* books (prefill time per book ≈ inter-arrival time), not about request rate per se.
+| c4img_S1shuffle_s3 | S1 requests in random order (all 10 books interleaved) | 0 | 0.1082 | 0.845 (0.993) | 297 / 869 | 126 / 826 | 19.9× / 4.5× | 22816 | GPU hit 55 %, **host hit 46 %** |
+
+- Random order ≈ S4 (every book live at once): TTFT tail 869 s like S4's 972 s, 0 errors, no crash (offload clean run #13). Host offload carries almost half the prefix hits here. This does not isolate the sibling-order (Marconi checkpoint) question → added `ORDER=withinbook` (books in sample order, siblings shuffled inside each book); queued.
+| c4img_S4_s3_rep2 | S4 interleave, repeat on the image | 0 | 0.1082 | 0.843 (0.989) | 260 / 980 | 64 / 373 | 24.5× / 2.6× | 22826 | host hit 73 %, identical to c4_S4_s3 |
+
+- Offload + cache-aware admission: **14 clean runs, 0 crashes** since the one crash without admission control. S4 reproduces to within 1 % (deterministic scheduler + greedy/MTP).
+| c4img_S1withinbook_s3 | S1, books in order but the 6 siblings shuffled (9/10 books: a next/blank arrives before the summary) | 0 | 0.1082 | 0.849 (1.002) | 68 / 215 | **139 / 948** | 4.0× / 4.3× (out>8) | 23270 | GPU hit 80 % (vs 82 %) |
+
+- Sibling order does **not** break prefix/SSM reuse (hit 80 % vs 82 %, 0 errors). What changes is *which* request decodes next to a cold prefill: per kind, blank TPOT mean 38 → 259 ms, max 174 → **948 ms** (5.6× its 170 ms solo; summ.py excludes out ≤ 8). Mechanism: a 4-token answer that arrives first for a book decodes its 3 intervals right after its own cold prefill, interleaved with the next book's prefill chunks, so each interval ≈ one 2176-token prefill step (~450 ms on the 3090, ~150 ms on the A100). The official client always sends the summary first, so the sample-order number (174 ms, 1.0×) is the expected one; this is the robustness bound. Worst-case lever if the organizers ever report a TPOT failure: chunk 1088 (halves the prefill step, ~8 % TTFT cost) — queued as a measurement, not adopted.
+
+### Load curve of the cand4 image (sample shape, arrival rate scaled)
+
+| load | run | errors | norm req/s (ceiling) | TTFT mean/max s | worst TTFT / TPOT | acc ratio |
+|---|---|---|---|---|---|---|
+| 1× | c4img_noargs_S1_s3 | 0 | 0.1082 (0.108) | 46 / 184 | 4.6× / 5.4× | 1.007 |
+| 1.5× | c4img_S2_s2 | 0 | **0.0967** (0.162) | 176 / 338 | **8.4×** / 5.7× | 1.007 |
+| 2× | c4_S2_s1p5 | 0 | 0.0750 (0.216) | 290 / 438 | 10.9× / 5.5× | 1.007 |
+
+- The server saturates between 1× and 1.5× of the sample rate (long books: ~1 book-read per inter-arrival). TTFT ratio crosses 10× between 1.5× and 2×. The ordering patch (AISC_SJF) targets exactly this band.
+
+### Urgency-ordered admission (AISC_SJF, dev3) — A/B at 2× load
+
+summ.py now also prints a **size-aware** worst TTFT ratio: TTFT / est_solo(prompt_len), est_solo fitted on our cold single runs (39 s @73.7k, 73 s @105k, 110 s @144k → 0.283·k + 0.00334·k², k = ktokens). The per-kind ratio over-penalises long books (S5 17.4× by kind is 6.9× size-aware) and is what the organizers' per-request solo baseline actually scales with.
+
+| run | order | errors | norm req/s | TTFT mean/max s | worst TTFT size-aware (by kind) | TPOT worst | hit % | prefill tokens |
+|---|---|---|---|---|---|---|---|---|
+| c4_S2_s1p5 | FCFS (cand4) | 0 | 0.0750 | 290 / 438 | **10.0×** (10.9×) — en_sum/134 (71k) waited 370 s | 5.5× | 82.8 | 1.238 M |
+| d3_sjf_S2_s1p5 | urgency | 0 | 0.0702 | 310 / 522 | **9.0×** (13.0×) — en_sum/134 331 s; en_sum/114 (100k) 522 s = 8.5× | 4.8× | 82.8 | 1.238 M |
+
+- Same prefill work and hit rate → no duplicated prefill; the ordering only moves who waits. Worst size-aware ratio improves 10.0× → 9.0× (the binding request is always the *shortest cold book*, as the model predicts). Cost: the longest books are pushed to the end, so the run's tail is longer → measured req/s −6 % in a 60-request run (work-conserving, so a long continuous eval would not lose throughput; a short one would). Pending: S1 (no regression?) and S4 (no starvation/timeouts) before deciding.
+| d3_sjf_S1_s3 | urgency, **1× load** | 0 | 0.1082 (=) | 55 / 211 (FCFS 46 / 184) | 5.4× (FCFS 4.7×) | **5.8×, max 957 ms** (FCFS 5.4×, 390 ms) | – | – |
+
+- At 1× the urgency order is a pure loss: req/s unchanged (ceiling), but TTFT mean +20 %, worst ratio 4.7× → 5.4×, and a 957 ms TPOT spike (a short answer decoding next to a cold prefill that FCFS would have placed differently). At 2× it buys 1× of TTFT ratio for −6 % req/s in a short run. The expected eval load is the sample's (0.1 req/s), so **not adopted**; kept as `AISC_SJF=1` (off by default) = the documented lever if the organizers' feedback ever shows a TTFT failure at high load. S4 pending (starvation check only).
+| d3_sjf_S4_s3 | urgency, **S4 interleave** | 0 | 0.1082 (=) | **213 / 1057** (FCFS 255 / 972) | **13.6×** size-aware (FCFS 22.8×) | 3.6× (FCFS 2.5×) | 22811 | no starvation: longest book waits 1057 s but at 5× its solo |
+
+- Where there *is* a backlog of cold books (S4, S2) the urgency order cuts the binding ratio hard (22.8× → 13.6×, 10.0× → 9.0×) with the same req/s; where there is none (S1) it only shuffles siblings and costs margin. → Next: **gate it** — FCFS until some cold waiting request is already near the SLO (wait / est_solo ≥ G, est_solo = cold tokens / online prefill-rate estimate), then urgency order. dev4, `AISC_SJF=1 AISC_SJF_GATE=4`.
+
+### Chunk 1088 (= 1 Mamba block) as a short-output-TPOT fallback — measurement
+
+| run | order | errors | norm req/s | TTFT mean/max s | size-aware worst TTFT | TPOT mean/max ms | blank TPOT mean/max ms |
+|---|---|---|---|---|---|---|---|
+| c4img_noargs_S1_s3 (2176) | sample | 0 | 0.1082 | 46 / 184 | 4.7× | 58 / 390 | 38 / 174 |
+| c4_b1088_S1_s3 | sample | 0 | 0.1082 | **75 / 230** | 5.9× | 68 / 432 | 67 / 432 |
+| c4img_S1withinbook_s3 (2176) | within-book shuffle | 0 | 0.1082 | 68 / 215 | 5.3× | 139 / 948 | 259 / 948 |
+| c4_b1088_S1withinbook_s3 | within-book shuffle | 0 | 0.1082 | 87 / 260 | 5.8× | 100 / 437 | 185 / 437 |
+
+- 1088 halves the worst blank TPOT only in the shuffled order (948 → 437 ms) and makes it *worse* in the official order (174 → 432 ms), while TTFT mean rises 46 → 75 s (+63 %: twice the steps, each with fixed per-step overhead and a half-empty Mamba chunk). **Rejected, also as a fallback.** 2176 stays; the short-output TPOT exposure is accepted for the official request order (1.0× there).
+
+### Memory headroom lever: `--max-cudagraph-capture-size 16` (S1, k=3)
+
+| run | capture | errors | norm req/s | TTFT mean/max s | TPOT mean/max ms | worst TTFT / TPOT | server peak MiB |
+|---|---|---|---|---|---|---|---|
+| c4img_noargs_S1_s3 | 32 | 0 | 0.1082 | 46 / 184 | 58 / 390 | 4.7× / 5.4× | 22816 |
+| c4_cg16_S1_s3 | 16 | 0 | 0.1082 | 51 / 197 | 64 / 405 | 5.0× / 5.6× | 22793 |
+
+- No measurable memory saving (−23 MiB, inside the ±0.5 GiB sampling noise) and slightly worse latency → keep 32. Per the user's decision (2A) the memory configuration stays as is until the organizers' feedback.
+
+### Gated urgency admission
+
+| run | gate | load | errors | norm req/s | TTFT mean/max s | size-aware worst TTFT | TPOT mean/max ms | note |
+|---|---|---|---|---|---|---|---|---|
+| c4img_noargs_S1_s3 (13:00) | – (FCFS) | 1× | 0 | 0.1082 | 46 / 184 | 4.7× | 58 / 390 | |
+| c4_cg16_S1_s3 (21:00, FCFS, cg16) | – | 1× | 0 | 0.1082 | 51 / 197 | 5.0× | 64 / 405 | evening runs are ~8 % slower (thermal drift) |
+| d3_sjf_S1_s3 | none (always on) | 1× | 0 | 0.1082 | 55 / 211 | 5.4× | 88 / 957 | |
+| d4_gsjf_S1_s3 | wait ≥ 4× est. solo (v1) | 1× | 0 | 0.1082 | 54 / 209 | 5.4× | 81 / 890 | = ungated → **gate v1 broken** |
+
+- Gate v1 bug: the online prefill-rate estimate divided this step's tokens by the *previous* step's duration; with decode-only steps in between (PSI 2) the rate came out ~20× too high, est. solo ~20× too small, so the gate was always open. Also, a timing-based gate would have needed a per-hardware calibration anyway. d4 S2/S4 and the first soak queue were cancelled.
+- **Gate v2 (cand5 image, sha 7c47df96)**: hardware independent — urgency order only while ≥ 3 *different cold books* wait in the admission window (book = hash of prompt tokens 2048–2112); books ordered by wait/size of their oldest request, arrival order inside a book; cached-prefix requests first as upstream; any exception → permanent fallback to upstream order. Unit-tested on a fake queue (3 cold books → short book first; 2 → upstream order). Activation is logged (`[aisc] sjf: urgency order ON`).
+- Running back to back: ab_c4_S1_s3 (FCFS baseline) → ab_c5_S1_s3 → ab_c5_S2_s1p5 → ab_c5_S4_s3 → soak 3 × (S1, S4) on cand5.
+
+Back-to-back A/B, gate v2 (22:00–23:00, no args, images cand4 / cand5):
+
+| run | image | load | errors | norm req/s | TTFT mean/max s | size-aware worst TTFT | TPOT mean/max ms | blank TPOT mean/max | gate activations | acc ratio |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ab_c4_S1_s3 | cand4 (FCFS) | 1× | 0 | 0.1082 | 48 / 188 | 4.8× | 61 / 415 | 35 / 184 | – | 1.005 |
+| ab_c5_S1_s3 | cand5 (gate v2) | 1× | 0 | 0.1082 | 52 / 205 | 5.3× | 62 / 418 | 36 / 178 | **0** | 1.005 |
+
+- At 1× the gate never opened (0 activations) → the admission order is upstream's; TPOT and the blank-answer TPOT are identical to the baseline (the 890–957 ms spikes of the ungated versions are gone). The TTFT difference (+4 s mean) is inside the run-to-run spread of the same FCFS config today (mean 46–51 s, max 184–197 s over four runs; this run also had +400 MiB of foreign GPU memory in use). **1× criterion passed.**
+| ab_c5_S2_s1p5 | cand5 (gate v2) | 2× | 0 | 0.0708 (FCFS 0.0750) | 326 / 534 (FCFS 290 / 438) | **8.9×** (FCFS 10.0×, ungated 9.0×) | 117 / 443 (ungated 168 / 841) | – | 7 | 1.007 |
+| ab_c5_S4_s3 | cand5 (gate v2) | S4 | 0 | 0.1082 | 216 / 1057 (FCFS 255 / 972) | **13.6×** (FCFS 22.8×) | 68 / 276 | – | 2 | 0.995 |
+
+**Gate v2 verdict: passed all three criteria** — 1× identical order (0 activations), 2× binding TTFT ratio 10.0× → 8.9× without the TPOT spike of the ungated version, S4 22.8× → 13.6×; 0 errors, no crash, accuracy unchanged. Cost: at 2× the long books finish last, so a short run's measured req/s is −5.6 % (work-conserving: same prefill tokens). cand5 (image sha256:7c47df96…) = submission candidate for 2026-12-06 per the user's decision; overnight soak 3 × (S1, S4) on the same image is running.
+
+### Overnight soak of cand5 (no args, image sha256:7c47df96…)
+
+| run | scenario | errors | crash | norm req/s | TTFT mean/max s | size-aware worst TTFT | TPOT mean/max ms | gate on | acc ratio (<60 %) |
+|---|---|---|---|---|---|---|---|---|---|
+| soak_c5_S1_1 | S1 | 0 | 0 | 0.1082 | 50 / 197 | 5.1× | 62 / 416 | 0 | 1.005 (0) |
+| soak_c5_S4_1 | S4 | 0 | 0 | 0.1082 | 221 / 1048 | 13.3× | 71 / 272 | 2 | 0.992 (0) |
+| soak_c5_S1_2 | S1 | 0 | 0 | 0.1082 | 50 / 196 | 5.0× | 60 / 392 | 0 | 1.005 (0) |
+| soak_c5_S4_2 | S4 | 0 | 0 | 0.1082 | 219 / 1048 | 13.3× | 72 / 289 | 2 | 0.992 (0) |
+| soak_c5_S1_3 | S1 | 0 | 0 | 0.1082 | 48 / 191 | 4.9× | 60 / 403 | 0 | 1.004 (0) |
+| soak_c5_S4_3 | S4 | 0 | 0 | 0.1082 | 213 / 1052 | 13.4× | 63 / 225 | 2 | 0.997 (0) |
+
+- Soak: 6/6 clean (0 errors, 0 crashes, fail-safe never triggered), S1 repeats within 2 s of each other, S4 identical. Together with the A/B runs cand5 has 9 clean runs; host offload + cache-aware admission now 25+ clean runs since the single crash.
+- **Submitted `ghcr.io/gkgk0119gmail-arch/aisc2627:v0.5.0`** = cand5 (local image sha256:7c47df96…, registry digest sha256:8fdbed1b…) on 2026-12-06 03:01 KST (user decision 1A, confirmed again at 02:30); the workflow created release v0.5.0. GPU experiments and the hourly loop were stopped afterwards at the user's request.
+
+
+### 2026-12-06 — where does prefill time go? (profiling round for the next development phase)
+
+**Torch profiler, cand5 image, one cold 117k-token book (en_sum/86/0), two 4 s windows** (3090 at ~630 MHz; GPU 100 % busy, no idle gaps):
+
+| window | GEMM (cutlass bf16 256×128) | attention (FlashInfer prefill, FP8 KV) | GDN + conv1d | other |
+|---|---|---|---|---|
+| early (ctx ≈ 10–20k) | 69 % | 26 % | 1.7 % | 2.8 % |
+| late (ctx ≈ 90–100k) | 39 % | **59 %** | 0.9 % | 1.4 % |
+
+→ prefill = GEMM + attention (99 %). GDN kernels, norms, sampler and memcpy are negligible. GEMMs already run at ~70 TF/s, near this card's peak. **Attention over the long context is the only large lever left**. On the A100 its share is probably higher: GEMMs gain more from the A100 than an FP8-dequant attention kernel does.
+
+**Attention microbench** (one chunk of 2176 queries vs a paged context; 16 q / 4 kv heads, d = 256):
+
+| ctx | FlashInfer FP8 KV (shipped) | FlashInfer BF16 KV | FA2 BF16 paged | FP8→BF16 dequant of the whole ctx |
+|---|---|---|---|---|
+| 18k | 12.9 ms (48 TF/s) | 10.2 ms | 11.3 ms | 0.2 ms |
+| 67k | 48.9 ms | 41.2 ms | 42.5 ms | 0.8 ms |
+| 133k | 97.9 ms | 82.9 ms | 85.0 ms | 1.6 ms |
+| 198k | 147.8 ms (47.5 TF/s) | 124.9 ms (56 TF/s) | 129.4 ms | 2.5 ms |
+
+- **The FP8 path costs +15–18 % on this card.** On the 3090, the in-kernel FP8→BF16 conversion is an integer/ALU cost. The A100 has a similar ALU rate but ~4× the tensor rate, so the overhead is likely relatively larger there (unmeasured).
+- Exact workaround tried: dequantize segments to BF16 and run FlashInfer ragged + LSE merge (max err 6e-5). It gives −10…−13 % at 67k but only −3 % at 198k, and becomes slower with large segments. **Too small to justify an attention-path change without A100 numbers.**
+
+**Prompt-lookup (n-gram) speculation, simulated on the BF16 reference outputs** (n = 3, k = 16 draft tokens):
+- en_sum_next: 6.1 tokens/step; these answers are verbatim book sentences.
+- en_sum: 1.08; summaries paraphrase, and MTP's ~1.8 is better.
+- en_sum_blank: 1.0; 3-token answers.
+- Decode volume is ~90 % summaries, so this does not affect throughput. It would only help the short "next" answers. Not pursued.
+
+### 2026-12-07 — attention lab: real tensors, which approximations survive
+
+Dev-only instrumentation `aisc_patches/lab.py` (`AISC_ATTN_DUMP`) saved the prefill attention inputs (query chunk, the request's FP8 K/V pages, kernel output) of all 9 attention modules (8 layers + MTP) for book 86 at ctx 30k and 100k (`results/attn_dump`, 3 GB). Offline recomputation matches the kernel output to 0.2 % (layout understood: kernel pages are 64 tokens, `[page, kv_head, 64, K‖V]`).
+
+| idea | result on real tensors (ctx 100k, rel. output error per head, mean over heads) | verdict |
+|---|---|---|
+| yardstick: FP8-like noise on K (what FP8 KV already costs) | 0.3–1.8 % | reference |
+| INT8 Q·Kᵀ (per-token scales, keys centred per head) | 0.15–1.1 %, always below the yardstick | viable |
+| INT8 Q·Kᵀ + INT8 P·V (P per row×256-key block, V per block×channel, lost mass re-added × block-mean V) | 0.3–1.2 %, at or below the yardstick | viable |
+| block-sparse prefill (drop key blocks with < 1e-3 mass, 64-query × 64-key pairs) | keeps 30–40 % of pairs per head but drops up to 37 % of a row's mass; 1.3–3.7 % error | rejected |
+| near/far (exact near blocks + mean-field far blocks, per kv-head group) | 60–70 % of pairs must stay exact for ~1 % error; at 10–17 % kept the error is 5–10 %; estimated-mass selection is worse | rejected |
+
+- Attention over a 100k-token book is **diffuse** (mean top-1 probability 0.08–0.34). There is no usable sparsity, so every sparse / hierarchical scheme is out. The next/blank tasks are verbatim retrieval, which makes these schemes doubly unsafe.
+- FlashInfer `fixed_split_size` / `disable_split_kv`: default is fastest (others +2…+15 %).
+
+**Literature check (sub-agent, sources in the session log):**
+- FlashInfer ≥ 0.7.0 dequantizes each FP8 K/V tile to BF16 once per CTA (query tile × key tile), i.e. still once per query tile. Published slowdown of FP8 vs BF16 prefill at head_dim 256: 1.42–1.46× on SM120 (flashinfer issue 7544). An open upstream PR (9515) that pre-widens FP8 once per call matches BF16 within 2 %. No A100 numbers exist.
+- FlashAttention-2 forward on the A100: ~190–200 TFLOP/s at head_dim 128 (63 % of peak).
+- SageAttention v1 (INT8 QKᵀ + FP16 PV) vs FA2: **1.37× on the A100**, 1.97× on the 3090. Local INT8 speedups will overstate the A100 gain.
+- No existing kernel combines INT8 MMA + paged/quantized KV + LLM long-context prefill on Ampere.
+
+**Plan derived from this:**
+1. `AISC_ATTN_BF16=1` (`aisc_patches/attn_seg.py`, written, untested): dequantize the request's FP8 pages once per layer and chunk into a BF16 scratch segment, run the stock FlashInfer BF16 kernel per segment, merge by log-sum-exp. Exact. Local gain expected small (FP8 costs +15–18 % here); A100 gain unknown, 1.0–1.45× of attention by the published FP8 penalty.
+2. INT8 kernel prototype (`scratchpad/attn/i8attn.py`, Triton): to be benchmarked; rule status of INT8 activations is unanswered by the organizers.
+3. Host KV cache size: one offload row = 20.05 MB per 1088-token block → 64 GiB ≈ 3.7M tokens ≈ 25 books. shm limit is 512 GiB (organizers), so a larger store is possible if the hidden scenario revisits books.
+
+### 2026-12-07 — compute only what is observed; exact attention; tokenization; where QPS ties are decided
+
+**Not yet logged from the attention lab (12-06/07):**
+- MTP draft length, solo TPOT (book 32 / book 5): k=1 37.1 / 38.5 ms, **k=2 34.0 / 35.6 ms (−8 %)**, k=3 36.6 / 36.0 ms → kept k=1 (k=2 marginal; reconsider for tail latency, see below).
+- INT8 Triton attention prototype (`scratchpad/attn/i8attn.py`): 1.43× vs FlashInfer FP8 locally, but ALU-heavy; SageAttention v1 gets only 1.37× on the A100 (1.97× on the 3090) → deprioritized.
+- `AISC_ATTN_BF16` in-server verify (single cold requests, books 32/5/86/134): rel. diff 2.1e-3 vs the stock kernel (= BF16 rounding of the stock result; fp32 merge, a BF16 merge gave up to 4.3e-3), 1.05–1.19× faster per call; the paged BF16 kernel on trivially indexed scratch pages is ~10 % faster than the ragged one.
+
+**Dead-computation elimination (`aisc_patches/dce.py`, `AISC_DCE=1`).** Of a non-final prompt token, the future observes only its K/V (computed from layer *inputs*) and the GDN states. Two attention kernels per chunk produce outputs nobody exact needs:
+1. *Level 1 (exact):* the MTP head's attention on non-final prompt chunks. vLLM runs the head there with K=0 drafts "only to keep the drafter KV in sync"; the KV write happens before the kernel, the kernel output is discarded.
+2. *Level 2 (main model exact, drafts approximate):* the last main layer's (31) attention on chunks ending > `AISC_DCE_L31` (4096) tokens before the prompt end. Its output feeds only the MTP head's K/V of those tokens.
+   The scheduler hook records "prompt tokens left after this chunk" keyed by sequence length; the builder hook swaps in a wrapper whose `run()` writes zeros for dead (layer, chunk) pairs.
+- Book 48 single request (cand5 + lab plugin): output identical with level 1 (sha equal, acceptance 0.726 both). Level 2: acceptance 0.726 → 0.714, output differs by one token at the end (spec-decode batch shapes change BF16 numerics; same class of difference as any acceptance change).
+
+**Run-time A/B on one server, clock-normalized** (`scratchpad/lab2.sh` + `mode_ab.py`; mode words in a mounted file switch the patches per request; prefix cache reset between requests; no host offload). The 3090's SM clock drifts 570–1800 MHz under load, so wall time varies ±40 % between identical runs; prefill is compute-bound, so GPU cycles = TTFT × mean SM clock (sampled every 50 ms) are stable (sd ≤ 1 %, except the first run at a high clock). Book 48 (105k tokens) cold prefill, 3 rounds, order alternated:
+
+| mode | Gcycles (mean of 3) | vs base |
+|---|---|---|
+| base (cand5) | 79.4 (75.7 / 81.6 / 80.8) | 1.000 |
+| bf16 (dequant-once) | 74.5 | 0.939 |
+| dce1 + dce2 | 73.0 | 0.919 |
+| **bf16 + dce1 + dce2** | **69.1** | **0.871** |
+
+→ −13 % prefill at 105k on the 3090 (exact for the main model). The share of attention grows with context and the A100's FP8 dequantization penalty is expected to be larger (tensor:ALU ratio), so this is likely a lower bound for long books on the A100.
+
+**Decode profile (book 32, solo, cand5).** py-spy: 86 % of the engine thread sits in `FlashInferMetadataBuilder.build` at `seq_lens.cpu()` = waiting for the GPU (GPU-bound, ~0.5 ms between steps). In-process timers (`lab.py`, `AISC_STEP_PROF` / `AISC_LAYER_PROF`): step = forward 47.5 ms + sample/propose 9–12 ms (MTP propose 5–6 ms); forward: 24 GDN layers 30.9 ms (core 8.9, MLP 17.2), 8 attention layers 14.3 ms (attention module 7.0, of which kernels 3.9 for 9 calls), lm_head ~2.5 ms. Decode is weight-bandwidth bound; small-M GEMMs reach ~700 GB/s in a microbench, ~420 GB/s in-server (clock throttling). Nothing structural to win on the decode side.
+
+**Where QPS ties are decided.** `req_throughput = round(ok / (max(done) − start), 4)`. A system that keeps up has QPS = N / (last arrival + tail of the last request). The sample: 60 / (554.0 + tail) → 0.1083 for tail < ~0.27 s, 0.1082 up to ~0.8 s. In our S1 runs the last request is `en_sum_blank/147/1` (cached prefix, 4 output tokens), tail 1.2 s locally. The generator orders each book's requests summary → next × 3 → blank × 2, so the last request of any run of this generator is a blank of the last book. Its latency = API tokenization (0.25 s CPU for a 500k-char prompt!) + prefill of the uncached suffix (≤ 1087 + ~100 tokens, the hybrid cache hits only at 1088-token blocks) + 2–3 decode steps.
+
+**Tokenization reuse (`aisc_patches/tokreuse.py`, `AISC_TOK_REUSE=1`).** Byte-level BPE never merges across pre-token boundaries; right after a newline followed by a non-space (optionally after one space) there is always one in the Qwen pre-tokenizer. A sibling prompt is tokenized as `ids(old)[:k] + tokenize(new[c:])` with c ≤ common prefix − 256 at such a boundary where the old encoding has a token start. Offline (`scratchpad/tok/prefix_tok.py`): 0 mismatches on all 50 sample siblings and 1500 random cuts; 254 ms → 14 ms per sibling. In-server (book 32, 15 sibling pairs alternated): **TTFT 0.901 → 0.733 s, e2e 1.368 → 1.172 s**, identical outputs; reuse path 6–7 ms vs 262 ms.
+
+**cand6** = cand5 + `AISC_ATTN_BF16` + `AISC_DCE` (L31 margin 4096) + `AISC_TOK_REUSE` (image ARG `AISC_FAST_DEFAULT=1`). Tokenization reuse checked on all 103 books of the full dataset (515 siblings): 0 mismatches, never a missing cut.
+
+**cand6 validation (3090, 0 errors everywhere; peak server memory 22.8–23.4 GiB):**
+
+| run | norm QPS | acc | TTFT mean/max | worst TTFT/solo (size-aware) | worst TPOT/solo |
+|---|---|---|---|---|---|
+| S2 k=1.5 cand5 (back to back) | 0.0706 | 0.8524 | 326 / 533 s | 13.3× (8.9×) | 5.9× |
+| S2 k=1.5 **cand6** | **0.0717** | 0.8495 | **292 / 485 s** | 12.1× (**8.3×**) | 6.0× |
+| S1 k=3 cand5 | 0.1082 | 0.8512 | 52 / 205 s | 5.1× (5.3×) | 5.8× |
+| S1 k=3 **cand6** | **0.1083** | 0.8543 | 52 / 205 s | 5.1× (5.2×) | 5.9× |
+| S4 k=3 cand5 | 0.1082 | 0.8465 | 216 / 1057 s | 26.4× (13.6×) | 3.8× |
+| S4 k=3 **cand6** | 0.1082 | 0.8498 | 213 / 1053 s | 26.3× (13.5×) | 3.8× |
+
+Overload (S2): +1.6 % QPS, −10 % mean TTFT. Keeping up (S1): the last request's tail is now short enough to round to **0.1083** (the tie-break digit, see above). S4 (interleaved 1053 s backlog) is unchanged — dominated by queueing, not compute. Accuracy differences are run-to-run noise (±0.003, both directions).
+
+**Does the MTP head need its own attention?** (`scratchpad/mtp_attn.sh`, single requests, acceptance of the 1-token drafts)
+
+| config | book 48 sum | book 32 sum | book 32 next / blank |
+|---|---|---|---|
+| base | 0.726 | 0.696 | 1.00 / 1.00 |
+| MTP attention output zeroed everywhere | **0.384** | **0.415** | 0.83 / 0.33 |
+| dce1 + dce2 (cand6) | 0.714 | 0.682 | 1.00 / 1.00 |
+
+→ The MTP head depends heavily on its attention (acceptance nearly halves without it; summary decode 20 → 31 s). Skipping the MTP prefill pass entirely is **rejected**. A windowed MTP attention (recent W tokens only, which would let the MTP layer skip far book tokens) is the only remaining variant; upper bound ≈ 1 of 33 layers of prefill (~3 %), not queued for now.
+
+**cand6 remaining scenarios** (vs the cand4 image runs of 12-05; not back to back, ±1 % clock drift):
+
+| run | norm QPS | acc | TTFT mean/max | worst TTFT/solo (size-aware) | worst TPOT/solo | server peak |
+|---|---|---|---|---|---|---|
+| S5 long books (≤227k) cand4 | 0.0867 | 0.8435 | 435 / 694 s | 17.4× (6.9×) | 6.3× | |
+| S5 **cand6** | 0.0863 | 0.8456 | 431 / 684 s | 17.1× (7.1×) | 6.3× | 23.36 GiB |
+| S6 burst 12 cand4 | 0.1082 | 0.8514 | 71 / 321 s | 8.0× (4.9×) | 5.8× | |
+| S6 **cand6** | 0.1082 | 0.8535 | 74 / 328 s | 8.2× (5.3×) | 5.9× | 23.36 GiB |
+| S7 short books, 2× rate cand4 | 0.2156 | 0.8743 | 32 / 102 s | 2.6× (2.6×) | 4.0× | |
+| S7 **cand6** | **0.2165** | 0.8646 | **28 / 88 s** | **2.2×** | **3.7×** | 23.09 GiB |
+
+0 errors, no HTTP 400 at 227k, no OOM with the 192 MiB attention scratch. cand6 passes all seven scenarios.
+
+**cand6 soak (repeat):** S1 0 err, **0.1083** again (TTFT 4.6×, TPOT 5.6×, acc 0.854); S4 0 err, 0.1082 (TTFT max 1013 s, TPOT 3.7×). Server peak 23.30 / 23.09 GiB. The 0.1083 on S1 is reproducible (2/2).
+
+**Submitted v0.6.0 = cand6** (image sha256:3c7a4acb…, push digest sha256:6ed6f608…) on 2026-12-07 11:45 KST, after the user's approval ("S1 S4 통과하면 v0.6.0 제출하자").

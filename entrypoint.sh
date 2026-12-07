@@ -10,10 +10,20 @@ set -euo pipefail
 #    are admitted first and evicted books are reloaded from host instead of re-prefilled
 #  - decode protection: prefill only every 2nd engine step (AISC_FORCE_PSI keeps it active under backlog)
 #  - MTP speculative decoding with the checkpoint's own MTP head (AISC_MTP=1, allowed by the organizers)
+#  - gated urgency admission (AISC_SJF=1, plugin): arrival order normally; when >= AISC_SJF_BOOKS different cold
+#    books are waiting, the cold books are admitted most-urgent (wait / cold tokens) first
 # Any arguments passed to the container replace DEFAULT_ARGS (used for local experiments).
 export AISC_EMBED_UVA=${AISC_EMBED_UVA:-1}
 export AISC_FORCE_PSI=${AISC_FORCE_PSI:-1}
 AISC_MTP=${AISC_MTP:-1}
+export AISC_SJF=${AISC_SJF:-0} AISC_SJF_BOOKS=${AISC_SJF_BOOKS:-3}
+# cand6 compute patches (plugin; each is exact for the main model's outputs, see aisc_patches/*.py):
+#  AISC_ATTN_BF16  long-context prefill attention: dequantize the FP8 KV once per layer/chunk, BF16 kernel, exact merge
+#  AISC_DCE        skip attention kernels whose output nothing observes (MTP head on non-final prompt chunks; last
+#                  layer on chunks ending > AISC_DCE_L31 tokens before the prompt end -> only MTP drafts can change)
+#  AISC_TOK_REUSE  API server: reuse the tokenization of a sibling prompt's shared prefix (exact, cut at a
+#                  pre-tokenizer boundary)
+export AISC_ATTN_BF16=${AISC_ATTN_BF16:-0} AISC_DCE=${AISC_DCE:-0} AISC_DCE_L31=${AISC_DCE_L31:-4096} AISC_TOK_REUSE=${AISC_TOK_REUSE:-0}
 if [[ $AISC_MTP == 1 ]]; then KV_DEFAULT=5368709120; else KV_DEFAULT=5905580032; fi
 DEFAULT_ARGS=(
   --language-model-only
@@ -41,7 +51,7 @@ free, total = torch.cuda.mem_get_info()
 budget = min(free, float(os.environ.get('GPU_BUDGET_GIB', '24')) * 2**30)
 reserve = float(os.environ.get('GPU_RESERVE_GIB', '0.3')) * 2**30
 print(f'{(budget - reserve) / total:.4f}')")
-echo "[entrypoint] gpu_memory_utilization=$GPU_UTIL AISC_EMBED_UVA=$AISC_EMBED_UVA AISC_FORCE_PSI=$AISC_FORCE_PSI AISC_MTP=$AISC_MTP args: $* ${VLLM_EXTRA_ARGS:-}"
+echo "[entrypoint] gpu_memory_utilization=$GPU_UTIL AISC_EMBED_UVA=$AISC_EMBED_UVA AISC_FORCE_PSI=$AISC_FORCE_PSI AISC_MTP=$AISC_MTP AISC_SJF=$AISC_SJF/$AISC_SJF_BOOKS ATTN_BF16=$AISC_ATTN_BF16 DCE=$AISC_DCE/$AISC_DCE_L31 TOK_REUSE=$AISC_TOK_REUSE args: $* ${VLLM_EXTRA_ARGS:-}"
 # shellcheck disable=SC2086
 exec vllm serve "${MODEL_PATH:-/model}" \
   --served-model-name "${SERVED_MODEL_NAME:-submission}" \

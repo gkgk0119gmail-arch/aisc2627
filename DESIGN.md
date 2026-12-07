@@ -24,7 +24,7 @@ Status: draft, being filled from `papers/*.md` and `EXPERIMENTS.md`. Sections ma
 
 Time budget per book on the A100 (estimate, see papers/flashattention2.md): a 150k-token book ≈ 2.0e15 GEMM + 1.5e15 attention FLOP → ~20–25 s; a 200k book ~30–35 s; the 1200-token summary decode ≈ 1200 × ~15–20 ms ≈ 20 s. Books arrive every ~55 s → the sample leaves ~50 % headroom; at 2× load there is none unless prefill and decode overlap perfectly.
 
-## 3. Architecture (current = cand4 = cand3 + MTP; cand3 = fallback without MTP)
+## 3. Architecture (submitted v0.6.0 = cand6 = cand5 + exact BF16 attention + DCE + tokenization reuse; v0.5.0 = cand5 = cand4 + gated urgency admission; v0.4.0 = cand4 = cand3 + MTP; cand3 = fallback without MTP)
 
 ```
 client ──SSE──> vLLM v0.34 OpenAI server
@@ -84,7 +84,8 @@ See `scripts/scenarios.md` for definitions. Fill one row per candidate × scenar
 | dev2 MTP (KV 5.0) | **0.1082, TPOT mean 73 ms (−46 %), worst 7.5×**, acc 1.005 ✓ | | | | | | |
 | dev2 MTP + FORCE_PSI 2 | **0.1082, TPOT mean 56 ms, worst 5.5×, TTFT 4.8×** ✓ | | | | | | |
 | **cand4** = cand3 + MTP (KV 5.0) | **0.1082, TTFT 4.8×, TPOT 5.3×**, peak 23.35 GiB ✓ | **0.0750, TTFT 10.9× (!), TPOT 5.5×** | | **0.1082, TPOT 2.5×** ✓ (TTFT max 972 s, acc 0.989) | **0 err (max 227k), 0.0867, TPOT 6.3×** ✓ (no-args image) | | |
-| cand4 image, no args (= eval path) | **0.1082, TTFT 4.6×, TPOT 5.4×, acc 1.007** ✓ → **submitted v0.4.0 (2026-12-05)** | | | | ✓ | | |
+| cand4 image, no args (= eval path) | **0.1082, TTFT 4.6×, TPOT 5.4×, acc 1.007** ✓ → **submitted v0.4.0 (2026-12-05)**; within-book shuffle ✓ (hit 80 %, blank TPOT 948 ms = 5.6×) | **1.5×: 0 err, 0.0967, TTFT 8.4×, TPOT 5.7×** ✓ | | rep2 ✓ identical (14 clean offload runs); random order ✓ (TTFT tail 869 s, host hit 46 %) | ✓ | **0 err, 0.1082, TTFT 8.0×, TPOT 5.8×** ✓ | **0 err, 0.2156 (ceiling), TTFT 2.6×, TPOT 4.0×** ✓ |
+| **cand6** = cand5 + ATTN_BF16 + DCE(L31 4096) + TOK_REUSE | **0.1083** (cand5 0.1082), TTFT 5.1×, TPOT 5.9×, acc 0.854 ✓ | **k=1.5: 0.0717** (cand5 0.0706 b2b), TTFT mean 292 s (−10 %), size-aware 8.3×, TPOT 6.0× ✓ | | 0.1082 (= cand5), TTFT max 1053 s ✓ | **0 err (227k), 0.0863**, TPOT 6.3× ✓ | 0.1082, TTFT 8.2× ✓ | **0.2165**, TTFT 2.2×, TPOT 3.7× ✓ |
 | **cand3** = FP8 + offload64 + caw16 + FORCE_PSI 2 | **0.1082, TTFT 4.3×, TPOT 6.8×** ✓ | **0.0766, TTFT 9.6×, TPOT 6.7×** ✓ | | **0.1082, TPOT 5.6×** ✓ (TTFT max 946 s) | | | |
 
 ## 6. Paper → design mapping (from `papers/*.md`)
@@ -113,7 +114,12 @@ See `scripts/scenarios.md` for definitions. Fill one row per candidate × scenar
 Done (see EXPERIMENTS.md): 262144 ✓, chunk 2176 ✓ (3264 ✗), caw16 ✓, offload64 ✓ (FP8, stable with caw16), MTP ✓, FORCE_PSI 2 ✓, BF16 KV ✗ (does not fit).
 
 1. **cand4 image final verification** (running): S4 interleave, then the *image with no arguments* (what the eval runs): S1, S5 long books, single cold run. Pass = 0 errors, no crash, acc ratio ≥ 0.95 and none < 60 %, TTFT/TPOT ≤ 10× solo on S1/S5. → **done, submitted `v0.4.0` on 2026-12-05.**
-2. **Decide MTP vs KV at 2× load** (cand3 TTFT 9.6× vs cand4 10.9×): try cand4 with `--max-num-seqs 12` (fewer concurrent books → less TTFT spread) and cand4 with KV 5.25 GiB (check A100 headroom: local peak 23.35 GiB at 5.0). Whichever keeps both TTFT and TPOT ≤ 8× at 2× wins.
-3. **S6 burst** (BURST=10) and **S7 many short books** on cand4 — admission behaviour, TTFT tail.
+2. ~~Decide MTP vs KV at 2× load~~ **done**: `--max-num-seqs 12` (0.0734, TTFT 11.5×) and KV 5.25 GiB (0.0744, 11.0×) change nothing vs cand4 (0.0750, 10.9×) → 2× load is prefill-compute-bound, not KV/admission-bound.
+2b. ~~Prefill chunk 3264 on cand4~~ **rejected**: S1 no TTFT gain, TPOT 5.3× → 6.6×; S2 TTFT −4 % only, TPOT 5.5× → 6.5×. 2176 stays. Larger chunks do not buy prefill throughput here (the Mamba chunk kernels + FP8 attention are already saturating the GPU at 2176).
+3. **S6 burst** ✓ (12 at t=0: 0 err, 0.1082, TTFT worst 8.0×, TPOT 5.8×) and **S7 many short books** ✓ (90 req at 2× rate: 0 err, 0.2156 = ceiling, TTFT 2.6×, TPOT 4.0×) on the cand4 image.
+3b. **Sibling order robustness**: `ORDER=shuffle` S1 (a next/blank request may arrive before the summary → Marconi checkpoint-miss risk; sample order is always summary-first) and a repeat S4 for offload crash counting. `--enable-mamba-shared-prefix-checkpoint` checked: needs a prefix match unit smaller than the Mamba block, which align mode does not give → not applicable.
 4. Offload stability: keep counting clean runs (currently 6+/6 with caw16; 1 crash without). Add a watchdog note: if the eval log shows the FlashInfer crash → fall back to no-offload config (`v0.3.x`).
-5. Deferred: scheduler-cls (short-first tie-break, shared-prefix pin), cascade attention backend, `--enable-mamba-shared-prefix-checkpoint` (needs MTP, unlocked now).
+4b. **Urgency-ordered admission (`AISC_SJF=1`, dev3)**: the 2× wall is prefill-compute-bound, so the only TTFT lever left is *order*. Within the cache-aware window, cold requests are sorted by wait / cold-tokens (descending) instead of arrival: the TTFT SLO is a ratio to the solo TTFT ∝ cold tokens, so this serves the request nearest its limit first (SJF with built-in aging). Measured: 2× size-aware worst TTFT 10.0× → 9.0× but req/s −6 % (long books pushed to the tail); 1× is a loss (TTFT 4.7× → 5.4×, TPOT spike 957 ms). **Unconditional version not adopted** (eval load ≈ sample). S4: 22.8× → 13.6× size-aware, no starvation. → **Gated version (dev4, `AISC_SJF_GATE=4`)**: FCFS until a cold waiting request is already at wait ≥ 4× its estimated solo TTFT (cold tokens / online prefill-rate EMA measured in schedule()), then urgency order. Should equal FCFS on S1 and the urgency result on S2/S4. d4 (timing gate) turned out always-open (rate-estimate bug) → replaced by **gate v2: ≥ 3 different cold books waiting** (hardware independent, fail-safe fallback), image `aisc2627:cand5`. **Passed** (1×: 0 activations, = FCFS; 2×: 10.0× → 8.9×; S4: 22.8× → 13.6×; req/s −5.6 % at 2× from the longer tail). cand5 soak 6/6 clean → **submitted v0.5.0 (2026-12-06 03:01 KST)**. Loop stopped at the user's request. **User decisions (2026-12-05):** submit cand5 (= cand4 image + `AISC_SJF=1`, built as `aisc2627:cand5`) on 12-06 iff these pass with S1 ≈ FCFS; keep memory as is; keep MTP; overnight = soak 4 × (S1, S4) on cand5 with no args (`soak_c5_*`).
+4d. **A100 memory headroom** (top risk: local peak 23.36 GiB vs 24 GiB cap): measure `--max-cudagraph-capture-size 16` on S1 (peak and TPOT) — queued; KV cannot go below 4.67 GiB with MTP.
+4c. ~~Chunk 1088 as the short-output-TPOT fallback~~ **rejected**: TTFT +63 % at 1×, blank TPOT worse in the official order (174 → 432 ms), better only in shuffled order (948 → 437 ms).
+5. Deferred: cascade attention backend, `--enable-mamba-shared-prefix-checkpoint` (needs a sub-block match unit → n/a in align mode).

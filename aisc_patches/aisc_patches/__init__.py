@@ -7,6 +7,17 @@ AISC_EMBED_UVA=1  Keep the Qwen3.5 input embedding table (248320x4096 BF16, ~1.9
 AISC_FORCE_PSI=1  Make `--prefill-schedule-interval N` work under backlog: vLLM 0.34 disables the interval once a
                   release step cannot drain the waiting queue (prefill_capacity_bound), which is exactly the
                   overloaded case where decodes need protecting. We clear that flag before every schedule().
+AISC_SJF=1        Gated urgency admission inside the cache-aware admission window. Default vLLM order there:
+                  requests with a cached prefix first (deepest first), cold requests in arrival order.
+                  When at least AISC_SJF_BOOKS (default 3) *different cold books* are waiting (a real
+                  backlog; a book = requests sharing the same early prompt tokens), the cold books are
+                  admitted most-urgent first: urgency = waiting time of the book's oldest request / its
+                  cold tokens. The per-request TTFT SLO is a ratio to the solo TTFT, which is proportional
+                  to the tokens that must be prefilled, so this serves the book nearest its limit first
+                  (shortest-job-first with built-in aging: a long book's urgency grows while it waits).
+                  Requests of one book keep their arrival order. Below the gate nothing changes.
+                  Measured (ungated): S4 worst TTFT ratio 22.8x -> 13.6x, 2x load 10.0x -> 9.0x, but a
+                  loss at 1x load, hence the gate. The gate is hardware independent (no timing estimate).
 AISC_DECODE_CAP=N While any running request is decoding, cap the tokens scheduled per step to N
                   (prefill chunks get smaller), so decode steps are not stretched by long prefill
                   chunks (TPOT SLO). With no decodes running, the full max-num-batched-tokens is used.
@@ -20,6 +31,25 @@ def _log(msg, *args):
     print("[aisc] " + (msg % args if args else msg), file=sys.stderr, flush=True)
 
 _done = False
+_mode = {"t": 0.0, "v": None}
+
+
+def lab_mode():
+    """Development only: AISC_LAB_MODE_FILE names a file whose words switch patches on/off at run time
+    (re-read at most twice a second). Returns None when the variable is unset (= patches always on)."""
+    path = os.environ.get("AISC_LAB_MODE_FILE")
+    if not path:
+        return None
+    import time
+    now = time.monotonic()
+    if now - _mode["t"] > 0.5:
+        _mode["t"] = now
+        try:
+            with open(path) as f:
+                _mode["v"] = set(f.read().split())
+        except OSError:
+            _mode["v"] = set()
+    return _mode["v"]
 
 
 def _embed_uva():
@@ -69,6 +99,89 @@ def _decode_cap(cap):
     Scheduler.schedule = schedule
 
 
+def _sjf():
+    import itertools
+    import time
+
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.request import RequestStatus
+
+    min_books = int(os.environ.get("AISC_SJF_BOOKS", "3"))
+    orig_reorder = Scheduler._reorder_waiting_by_cached_prefix
+    state = {"on": False, "n_on": 0}
+
+    def book_of(r):
+        b = getattr(r, "_aisc_book", None)
+        if b is None:
+            ids = r.prompt_token_ids
+            if ids is not None and r.num_prompt_tokens >= 2112:
+                b = hash(tuple(int(x) for x in ids[2048:2112]))  # inside the book text, past any preamble
+            else:
+                b = id(r)
+            r._aisc_book = b
+        return b
+
+    def reorder(self):
+        if len(self.waiting) < 2:
+            return
+        if self.kv_cache_manager.usage < self.cache_aware_threshold:
+            return
+        head = list(itertools.islice(self.waiting, self.cache_aware_window))
+        slots = [i for i, r in enumerate(head)
+                 if r.status == RequestStatus.WAITING and not r.num_computed_tokens]
+        if len(slots) < 2:
+            return
+        get_num_cached = self.kv_cache_manager.get_num_cached_tokens
+        cached = {i: get_num_cached(head[i]) for i in slots}
+        now = time.time()
+        urgency = {}  # cold book -> urgency of its oldest waiting request
+        for i in slots:
+            if cached[i]:
+                continue
+            r = head[i]
+            u = max(0.0, now - r.arrival_time) / max(1, r.num_prompt_tokens)
+            b = book_of(r)
+            if u > urgency.get(b, -1.0):
+                urgency[b] = u
+        on = len(urgency) >= min_books
+        if on != state["on"]:
+            state["on"] = on
+            if on:
+                state["n_on"] += 1
+                if state["n_on"] <= 20 or state["n_on"] % 50 == 0:
+                    _log("sjf: urgency order ON (%d cold books waiting, activation #%d)", len(urgency), state["n_on"])
+        if not on:
+            return orig_reorder(self)
+
+        def key(i):
+            if cached[i]:
+                return (0, -cached[i], 0.0, i)  # cached prefix first, deepest first (as upstream)
+            return (1, 0, -urgency[book_of(head[i])], i)  # then cold books by urgency, arrival order inside
+
+        order = sorted(slots, key=key)
+        if order == slots:
+            return
+        reordered = list(head)
+        for slot, source in zip(slots, order):
+            reordered[slot] = head[source]
+        self.waiting.remove_requests(head)
+        for r in reversed(reordered):
+            self.waiting.prepend_request(r)
+
+    def safe_reorder(self):
+        # Never let this optional policy take the engine down: on any error fall back to upstream for good.
+        if state.get("broken"):
+            return orig_reorder(self)
+        try:
+            return reorder(self)
+        except Exception as e:  # noqa: BLE001
+            state["broken"] = True
+            _log("sjf: disabled after error %r; using upstream order", e)
+            return orig_reorder(self)
+
+    Scheduler._reorder_waiting_by_cached_prefix = safe_reorder
+
+
 def _force_psi():
     from vllm.v1.core.sched.scheduler import Scheduler
 
@@ -92,6 +205,30 @@ def register():
     if os.environ.get("AISC_FORCE_PSI") == "1":
         _force_psi()
         _log("patch enabled: AISC_FORCE_PSI")
+    if os.environ.get("AISC_SJF") == "1":
+        _sjf()
+        _log("patch enabled: AISC_SJF (min cold books=%s)", os.environ.get("AISC_SJF_BOOKS", "3"))
+    if os.environ.get("AISC_TOK_REUSE") == "1":
+        from . import tokreuse
+        tokreuse.enable()
+        _log("patch enabled: AISC_TOK_REUSE")
+    if os.environ.get("AISC_ATTN_BF16") == "1":
+        from . import attn_seg
+        attn_seg.enable()
+        _log("patch enabled: AISC_ATTN_BF16 (segment %s tokens)", os.environ.get("AISC_ATTN_SEG", "32768"))
+    if os.environ.get("AISC_DCE") == "1":  # after attn_seg: wraps whatever prefill wrapper that one installed
+        from . import dce
+        dce.enable()
+        _log("patch enabled: AISC_DCE (last-layer margin %s)", os.environ.get("AISC_DCE_L31", "0"))
+    if os.environ.get("AISC_STEP_PROF") == "1":  # development only
+        from . import lab
+        lab.step_prof()
+    if os.environ.get("AISC_LAYER_PROF") == "1":  # development only
+        from . import lab
+        lab.layer_prof()
+    if os.environ.get("AISC_ATTN_DUMP"):  # development only (see lab.py)
+        from . import lab
+        lab.attn_dump(os.environ["AISC_ATTN_DUMP"])
     cap = int(os.environ.get("AISC_DECODE_CAP", "0"))
     if cap > 0:
         _decode_cap(cap)

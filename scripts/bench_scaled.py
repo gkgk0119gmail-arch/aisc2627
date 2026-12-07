@@ -5,9 +5,11 @@ Environment variables (all optional; defaults reproduce the official sample exac
   RATE=r         arrival rate in req/s before scaling (default 0.1)
   BOOKS=5,14,..  book ids (default: the sample's 10 books)
   NEXT=3 BLANK=2 questions per book
-  ORDER=book|interleave|shuffle   book: the sample order (6 siblings back to back);
+  ORDER=book|interleave|shuffle|withinbook   book: the sample order (6 siblings back to back);
                  interleave: round-robin across books (worst case for prefix reuse: every book is live at once);
-                 shuffle: random permutation (seeded)
+                 shuffle: random permutation (seeded);
+                 withinbook: book order kept, the 6 siblings of each book shuffled (a next/blank request may
+                 arrive before the summary -> tests the Mamba checkpoint position, not book eviction)
   BURST=n        send the first n requests at t=0 (queue build-up), rest Poisson
 usage (from the 2627/ repo root): bench_scaled.py <bench.py args>"""
 import os, random, sys
@@ -40,6 +42,16 @@ def build_requests(tokenizer, seed):
     elif ORDER == "shuffle":
         order = reqs[:]
         random.Random(f"{seed}:order").shuffle(order)
+    elif ORDER == "withinbook":
+        rng = random.Random(f"{seed}:withinbook")
+        by_book = {}
+        for r in reqs:
+            by_book.setdefault(r["ref"], []).append(r)
+        order = []
+        for b in by_book:
+            grp = by_book[b][:]
+            rng.shuffle(grp)
+            order.extend(grp)
     else:
         order = reqs
     # re-assign the (already drawn) inter-arrival gaps in the new order

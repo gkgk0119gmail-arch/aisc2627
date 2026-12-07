@@ -6,4 +6,10 @@ RUN chmod +x /opt/submission/entrypoint.sh
 # Build-time default for MTP speculative decoding (entrypoint reads AISC_MTP; cand3 image = 0, cand4 image = 1)
 ARG AISC_MTP_DEFAULT=1
 ENV AISC_MTP=${AISC_MTP_DEFAULT}
+# Gated urgency admission (cand5 image = 1; cand4 = 0)
+ARG AISC_SJF_DEFAULT=0
+ENV AISC_SJF=${AISC_SJF_DEFAULT}
+# cand6 compute patches: bf16 dequant-once attention + dead-computation elimination + tokenization reuse (cand6 = 1)
+ARG AISC_FAST_DEFAULT=0
+ENV AISC_ATTN_BF16=${AISC_FAST_DEFAULT} AISC_DCE=${AISC_FAST_DEFAULT} AISC_TOK_REUSE=${AISC_FAST_DEFAULT}
 ENTRYPOINT ["/opt/submission/entrypoint.sh"]
