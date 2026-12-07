@@ -212,6 +212,10 @@ def register():
         from . import tokreuse
         tokreuse.enable()
         _log("patch enabled: AISC_TOK_REUSE")
+    if os.environ.get("AISC_ATTN_I8") == "1":  # experimental, not shipped; before attn_seg so that one wraps it
+        from . import attn_i8
+        attn_i8.enable()
+        _log("patch enabled: AISC_ATTN_I8 (experimental; margin %s)", os.environ.get("AISC_I8_MARGIN", "4096"))
     if os.environ.get("AISC_ATTN_BF16") == "1":
         from . import attn_seg
         attn_seg.enable()
@@ -220,9 +224,27 @@ def register():
         from . import dce
         dce.enable()
         _log("patch enabled: AISC_DCE (last-layer margin %s)", os.environ.get("AISC_DCE_L31", "0"))
+    if os.environ.get("AISC_FILL") is not None and os.environ.get("AISC_DCE") == "1":  # experimental, not shipped
+        from . import latefill
+        latefill.enable()
+        _log("patch enabled: AISC_FILL (experimental late-layer fill; S=%s)", os.environ.get("AISC_FILL"))
+    if os.environ.get("AISC_DCE_MTP_TAIL") == "1":  # experimental (exact): skip the MTP head's dead tail on draft-less prefill
+        from . import mtptail
+        mtptail.enable()
+        _log("patch enabled: AISC_DCE_MTP_TAIL (experimental)")
+    if os.environ.get("AISC_SOFT_ADMIT") == "1":  # experimental, not shipped
+        from . import softadmit
+        softadmit.enable()
+        _log("patch enabled: AISC_SOFT_ADMIT (experimental; headroom %s blocks)", os.environ.get("AISC_SOFT_HEADROOM", "16"))
     if os.environ.get("AISC_STEP_PROF") == "1":  # development only
         from . import lab
         lab.step_prof()
+    if os.environ.get("AISC_LATEFILL") is not None:  # development only (quality emulation)
+        from . import lab
+        lab.latefill()
+    if os.environ.get("AISC_SCHED_PROF") == "1":  # development only
+        from . import lab
+        lab.sched_prof()
     if os.environ.get("AISC_LAYER_PROF") == "1":  # development only
         from . import lab
         lab.layer_prof()

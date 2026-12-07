@@ -223,3 +223,161 @@ def layer_prof():
     Qwen3_5DecoderLayer.forward = layer_forward
     Qwen3_5Model.forward = model_forward
     _log("lab: layer profiler on")
+
+
+def sched_prof():
+    """AISC_SCHED_PROF=1 (development only): where does the engine's wall time go under load?
+    Every engine step is classified by what the scheduler put into it: prefill-only, mixed (prefill chunk + decodes),
+    decode-only while a cold request waits that does not fit into the free KV blocks (dec_blocked), decode-only with
+    other pending prefill work (dec_pending, e.g. the cadence step), decode-only with nothing pending (dec_free).
+    With async scheduling step N+1 is scheduled before step N's output is processed, so steps are kept in a FIFO and
+    a step's duration is the time between consecutive update_from_output() calls. Summary every 60 s."""
+    import collections
+    import time
+
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    orig_schedule = Scheduler.schedule
+    orig_update = Scheduler.update_from_output
+    C = ("prefill", "mixed", "dec_blocked", "dec_pending", "dec_free")
+    acc = {c: [0.0, 0, 0, 0] for c in C}          # seconds, steps, prefill tokens, decode request-steps
+    fifo = collections.deque()
+    st = {"idle": 0.0, "last_end": None, "last_log": time.monotonic(), "start": None, "dhist": {}}
+
+    def schedule(self, *a, **kw):
+        out = orig_schedule(self, *a, **kw)
+        try:
+            t = time.monotonic()
+            if st["start"] is None:
+                st["start"] = t
+            p = d = 0
+            for rid, n in out.num_scheduled_tokens.items():
+                r = self.requests.get(rid)
+                if r is not None and r.num_output_tokens == 0 and n > 1:
+                    p += n
+                else:
+                    d += 1
+            if p or d:
+                if p and d:
+                    cat = "mixed"
+                elif p:
+                    cat = "prefill"
+                else:
+                    cat = "dec_free"
+                    if len(self.waiting) > 0:
+                        cat = "dec_pending"
+                        head = self.waiting.peek_request()
+                        free = self.kv_cache_manager.block_pool.get_num_free_blocks()
+                        need = (head.num_prompt_tokens - self.kv_cache_manager.get_num_cached_tokens(head)) // 64
+                        if need > free:
+                            cat = "dec_blocked"
+                    elif any(r.num_output_tokens == 0 for r in self.running):
+                        cat = "dec_pending"
+                    st["dhist"][d] = st["dhist"].get(d, 0) + 1
+                fifo.append((cat, p, d, t))
+        except Exception as e:  # noqa: BLE001
+            _log("sched_prof error %r", e)
+        return out
+
+    def update_from_output(self, *a, **kw):
+        res = orig_update(self, *a, **kw)
+        t = time.monotonic()
+        if fifo:
+            cat, p, d, ts = fifo.popleft()
+            last = st["last_end"]
+            begin = ts if last is None or ts > last else last       # scheduled after the previous step ended: idle gap
+            if last is not None and ts > last:
+                st["idle"] += ts - last
+            x = acc[cat]
+            x[0] += t - begin
+            x[1] += 1
+            x[2] += p
+            x[3] += d
+        st["last_end"] = t
+        if t - st["last_log"] > 60:
+            st["last_log"] = t
+            _log("sched_prof %.0f s | " % (t - st["start"]) + " | ".join(
+                "%s %.1f s (%d steps, %d ptok, %d dreq)" % (c, *acc[c]) for c in C)
+                 + " | idle %.1f s | decode-only batch sizes %s" % (st["idle"], dict(sorted(st["dhist"].items()))))
+        return res
+
+    Scheduler.schedule = schedule
+    Scheduler.update_from_output = update_from_output
+    _log("patch enabled: AISC_SCHED_PROF")
+
+
+def latefill():
+    """AISC_LATEFILL=S (development only): QUALITY emulation of "identity late-layer fill" for book tokens.
+    For a prefill chunk that ends >= AISC_LATEFILL_MARGIN tokens before the end of its prompt, layers >= S still run
+    (so their K/V and recurrent state are written from their input) but their output is discarded for these rows:
+    the residual stream stays at the layer-S state. This is what a real implementation would produce (which would
+    skip the attention kernel, read-out and MLP of those layers); here nothing gets faster.
+    With AISC_LAB_MODE_FILE the mode word "lf<S>" selects S per request (no word = off). Needs AISC_DCE=1."""
+    import torch
+    from vllm.models.qwen3_5.nvidia.model import Qwen3_5DecoderLayer, Qwen3_5Model
+    from vllm.v1.attention.backends import flashinfer as fi
+
+    from . import dce, lab_mode
+
+    S_ENV = int(os.environ.get("AISC_LATEFILL", "0"))
+    MARGIN = int(os.environ.get("AISC_LATEFILL_MARGIN", "4096"))
+    st = {"q": 0, "n": 0, "S": 0, "uses": 0}
+
+    def split():
+        m = lab_mode()
+        if m is None:
+            return S_ENV
+        for w in m:
+            if w.startswith("lf") and w[2:].isdigit():
+                return int(w[2:])
+        return 0
+
+    orig_build = fi.FlashInferMetadataBuilder.build
+
+    def build(self, common_prefix_len, common_attn_metadata, *a, **kw):
+        md = orig_build(self, common_prefix_len, common_attn_metadata, *a, **kw)
+        st["q"] = 0
+        try:
+            S = split()
+            if S > 0 and md.num_prefills == 1 and md.num_prefill_tokens >= 256:
+                r = common_attn_metadata.num_reqs - 1
+                npages = int(self.paged_kv_indptr.np[r + 1] - self.paged_kv_indptr.np[r])
+                L = (npages - 1) * self.page_size + int(self.paged_kv_last_page_len.np[r])
+                if dce.REMAINING.get(L, 0) >= MARGIN:
+                    st["q"], st["n"], st["S"] = md.num_prefill_tokens, common_attn_metadata.num_actual_tokens, S
+        except Exception as e:  # noqa: BLE001
+            _log("latefill build error %r", e)
+        return md
+
+    fi.FlashInferMetadataBuilder.build = build
+    o_layer = Qwen3_5DecoderLayer.forward
+    o_model = Qwen3_5Model.forward
+
+    def model_forward(self, *a, **kw):
+        if not getattr(self, "_aisc_lf_idx", False):
+            for i, layer in enumerate(self.layers):
+                layer._aisc_idx = i
+            self._aisc_lf_idx = True
+        try:
+            return o_model(self, *a, **kw)
+        finally:
+            if st["q"]:
+                st["uses"] += 1
+                if st["uses"] in (1, 200, 2000):
+                    _log("latefill: emulating split S=%d on %d book rows (chunk #%d)", st["S"], st["q"], st["uses"])
+            st["q"] = 0            # one model forward per built step; the MTP head must not reuse the mask
+
+    def layer_forward(self, hidden_states, residual, positions, **kw):
+        q = st["q"]
+        idx = getattr(self, "_aisc_idx", -1)
+        if not q or idx < st["S"] or hidden_states.shape[0] != st["n"] or torch.cuda.is_current_stream_capturing():
+            return o_layer(self, hidden_states, residual, positions, **kw)
+        keep = hidden_states[-q:].clone() if residual is None else hidden_states[-q:] + residual[-q:]
+        h, r = o_layer(self, hidden_states, residual, positions, **kw)
+        r[-q:] = keep              # the stream of the book rows stays at the split state
+        h[-q:] = 0
+        return h, r
+
+    Qwen3_5Model.forward = model_forward
+    Qwen3_5DecoderLayer.forward = layer_forward
+    _log("patch enabled: AISC_LATEFILL (emulation; S=%d, margin %d)", S_ENV, MARGIN)

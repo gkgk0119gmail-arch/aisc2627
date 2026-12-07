@@ -429,3 +429,181 @@ Overload (S2): +1.6 % QPS, −10 % mean TTFT. Keeping up (S1): the last request'
 **cand6 soak (repeat):** S1 0 err, **0.1083** again (TTFT 4.6×, TPOT 5.6×, acc 0.854); S4 0 err, 0.1082 (TTFT max 1013 s, TPOT 3.7×). Server peak 23.30 / 23.09 GiB. The 0.1083 on S1 is reproducible (2/2).
 
 **Submitted v0.6.0 = cand6** (image sha256:3c7a4acb…, push digest sha256:6ed6f608…) on 2026-12-07 11:45 KST, after the user's approval ("S1 S4 통과하면 v0.6.0 제출하자").
+
+### 2026-12-07 (later) — INT8 attention in the server: built, measured, dropped
+
+`aisc_patches/attn_i8.py` (`AISC_ATTN_I8=1`, experimental, never shipped): for prefill chunks ending ≥ 4096 tokens before the prompt end, Q/K/P/V are quantized to int8 on the fly per segment (K centred per kv head, per-token scales; P per row × 128-key block with the lost mass re-added × block-mean V; V per block × channel), Triton kernel with int8 `tl.dot`, exact LSE merge of 32768-token segments. Organizers have not answered whether activation INT8 is allowed (Q&A #20135718, still 0 replies on 12-07).
+
+- Microbench (random data, 2176 queries, ctx 132k, 3090 at 1800 MHz): FlashInfer FP8 98.4 ms; QK8+PV16 85.9 ms (1.15×); **QK8+PV8 68.2 ms (1.44×)**. Larger tiles exceed the shared-memory limit.
+- **In the server on real tensors** (book 48, `AISC_I8_VERIFY=1`, 9 attention calls per chunk): rel. diff vs the stock kernel 0.4–1.0 % (worst head 0.9–1.7 %), as predicted offline. Cumulative time to ctx 91k: quantize 5.6 s + attention 11.4 s + merge 0.2 s = 17.2 s vs stock FP8 14.7 s … per call at 91k: 102 ms vs 116 ms (**1.14–1.17×**). The exact BF16 path of cand6 already gives 1.05–1.19×. The transient quantization (LUT + divide + round over 2 × L × 4 × 256 values per chunk and layer) eats the kernel's gain.
+- Side effect: MTP acceptance 0.714 → 0.654 (hidden states perturbed by ~1 %), summary text diverges.
+- A100 outlook: worse, not better. The INT8 path trades tensor-core work for ALU work (scales, rounding, exp); the A100 has ~4.4× the 3090's tensor rate but fewer CUDA cores, so the ALU part weighs more there (SageAttention: 1.97× on a 3090 but 1.37× on an A100 for a hand-tuned kernel).
+
+→ **Dropped.** No gain over the exact path locally, an accuracy cost, lower draft acceptance, unverifiable on the A100 and of unclear rule status. The module stays in the tree as a documented dead end (off unless `AISC_ATTN_I8=1`).
+
+**Where does the time go under overload? (analysis in progress)** S2 (k = 1.5, cand6): 1255 s for 1.197 M cold prompt tokens and 10.1 k output tokens. Summaries decode at 43–138 ms/token (sum of summary decode wall time 829 s). A solo-rate estimate of the cold prefill gives only ~780 s, so ~35 % of the run is not explained by prefill compute at the solo rate (thermal throttling, decode-only steps, sibling suffixes, cache reloads?). `AISC_SCHED_PROF=1` (`lab.py`) now classifies every engine step (prefill-only / mixed / decode-only with or without pending prefill / between steps); runs `prof_c6_S2_s1p5`, `prof_c6_S1_s3`.
+
+### 2026-12-07 (evening) — overload time accounting, two literature surveys, local GPU lost
+
+**Scheduler time accounting** (`AISC_SCHED_PROF=1`, runs `prof_c6_S2_s1p5` / `prof_c6_S1_s3`; step counts are reliable, the per-category seconds of this first version were shifted by one step under async scheduling — fixed afterwards with a FIFO):
+
+| run | prefill-only steps | mixed steps (chunk + decodes) | decode-only, prefill work pending | decode-only, nothing pending |
+|---|---|---|---|---|
+| S2 k=1.5 (1149 s) | 371 (787k tok, 2122/step) | 428 (449k tok, **1049/step**) | **2950** | 310 |
+| S1 k=3 (first 673 s) | 280 | 94 | 543 | 1087 |
+
+- In mixed steps the cold chunk is 1088 tokens, not 2176: the decode tokens take a slot of the 2176 budget and the remainder is trimmed to the Mamba block size. Costs ~2 % (extra cadence steps) and happens to protect TPOT; left alone.
+- With the cadence (prefill every 2nd step) the decode-only-with-pending count should equal the mixed count (428). The other **~2500 decode-only steps (≈ 150–190 s of 1149 s, 13–16 %)** are steps where cold books wait but none is admitted. The 10-s engine log shows the pattern: e.g. 03:38:36–03:39:06 one request decoding at 26–29 tok/s, 16 waiting, KV usage flat at 64.7 %, then a drop to 7 % and the next book starts. Cause: a cold book is admitted only if its *whole* prompt fits into the free KV blocks (`scheduler_reserve_full_isl`); the pool holds ~290k tokens, so while a 150–200k book is still referenced by a decoding request the next book waits and the GPU runs bandwidth-bound decode-only steps at a few % of its compute capacity.
+- This is **KV-memory head-of-line blocking**, and it should weigh more on the A100: prefill is ~4× faster there, decode only ~1.7×, so the summary-decode phases that block admission are a larger share of the cycle.
+- Idea (not yet built): *soft admission* — let the next cold book start prefilling into the free blocks while the current book decodes (decode tokens ride along in the chunk steps), pause it (never preempt) when free blocks minus a reserve for the running decoders' remaining output run out, at most one such book at a time. Exact (no numeric change), rule-safe (admission control).
+
+**Literature survey 1 — prefill compute** (`papers/survey2-prefill-compute.md`). Only one credible new direction: *late-layer cache fill* for book tokens (POP, arXiv 2602.03295; RidgeFill, arXiv 2611.09709 — verified by a second read of the HTML): book tokens run layers 0..S−1; for layers ≥ S the K/V (attention layers) and the recurrent state update (GDN layers) are computed from the layer-S state, attention read-out and MLP are skipped; the last 4096 tokens and all generated tokens run every layer. RidgeFill tests **Qwen3.5-9B** (identity fill, novel-token ΔNLL vs exact, 8K–128K documents): S=20 +0.006, S=16 +0.015, S=12 +0.023 nats; but filled-region needle retrieval at S=12 drops 99.8 → 80 %, and there are **no retrieval or ROUGE numbers for S ≥ 16**. This generalizes our DCE level 2 (which is the S = 31 attention-only case). Estimated gain at 100k context: S=22 ≈ 18–22 % of prefill (2 attention kernels + 10 MLPs), S=16 ≈ 33 %. Outputs change → accuracy rule decides; rule status of approximate prefill is unanswered by the organizers (same open Q&A item as INT8). Quality emulation written (`lab.latefill`, `AISC_LATEFILL=S`, mode words `lf<S>`; evaluation client `scratchpad/lf_eval.py`): not run yet.
+Everything else surveyed was rejected: query-aware token selection (six questions share one cache), methods needing training, parallel block encoding (cannot merge GDN state), decode-only sparse attention, low-rank logits.
+
+**Literature survey 2 — SLO scheduling** (`papers/survey2-slo-scheduling.md`). No total-work win in the literature. For the worst TTFT ratio, EDF with deadline = arrival + 10 × solo (with a feasibility look-ahead, shortest-first as overload fallback) dominates our wait/size (HRRN) order in theory; a slack ledger for decode-only steps is worth ~1–2 % in backlog. Their hypothesis that sibling suffixes halve the cold chunk is confirmed in the table above (it is the decode tokens that do it).
+
+**Local GPU lost.** During `prof_c6_S1_s3` (673 s in, a decode-only step) the engine died with `CUDA error: unspecified launch failure`; the kernel log shows **Xid 79 "GPU has fallen off the bus"** at 13:01:40 KST followed by Xid 154 (reboot required). `nvidia-smi` no longer sees the card. This is a hardware-level event on the local 3090 (it had been throttling down to 225 MHz), not a fault of the image; the 31 errors of that run are connection errors after the crash. All GPU experiments are blocked until the machine is rebooted.
+
+### 2026-12-07 (night) — late-layer fill: quality emulation, real implementation, speed
+
+After the reboot (power limit now 280 W; desktop apps hold 1.5 GiB of GPU memory, so the lab server runs with a 4 GiB KV pool and the full-size bench does not fit). Lab scripts now live in `scripts/lab/` (`lab_server.sh`, `lf_eval.py`, `lf_report.py`, `mode_ab.py`); the scratchpad copies were lost in the reboot.
+
+**Emulation** (`lab.latefill`, mode word `lf<S>`: layers ≥ S run but their output is discarded for book rows ≥ 4096 tokens before the prompt end). Score = official ROUGE-Lsum vs gold; "ref" = the BF16-KV reference run; base = cand6 behaviour (`bf16 dce1 dce2`).
+
+| book (tokens) | mode | summary (ref) | 3 × next | 2 × blank | summary draft acceptance |
+|---|---|---|---|---|---|
+| 32 (74k) | base | 0.409 (0.413) | = ref | = ref | 0.709 |
+| 32 | lf20 | 0.432 | identical text to base | identical | 0.646 |
+| 48 (105k) | base | 0.315 (0.427), hit 1200 tokens | 1.0 ×3 | 1.0 ×2 | 0.891 |
+| 48 | lf20 / lf16 / lf12 | 0.324 / 0.411 / 0.381 | 1.0 ×3 each | 1.0 ×2 each | 0.688 / 0.760 / 0.730 |
+| 5 (144k) | base | 0.340 (0.355) | 1.0 ×3 | 1.0 ×2 | |
+| 5 | lf20 / lf16 / lf12 | 0.404 / **0.094** / 0.314 | 1.0 ×3 each | 1.0 ×2 each | |
+
+- Verbatim retrieval (next sentence, blank) survives every split tested, even S = 12, on 74k–144k books: 45/45 answers correct, 40/45 character-identical to base.
+- Summaries are the risk: book 5 at S = 16 fell into a repetition loop (the model switched to the memorized original character names, "Elizabeth … Jane (Elizabeth? No, the text names …" until max_tokens) → 0.094 = 27 % of the reference, below the 60 % per-request floor. S = 20 and S = 12 were fine on that book. One such summary would invalidate a submission, so the failure *rate* matters, not the mean.
+
+**Real implementation** (`aisc_patches/latefill.py`, `AISC_FILL=S`, mode word `fill<S>`; phase 1 = skip the MLP of layers ≥ S for the fill rows and, via `dce.FILL`, the attention kernel of attention layers ≥ S; the GDN core and the q/k/v/o projections still run). Book 32 at S = 20: the five short answers are character-identical to the emulation, the summary differs in wording (0.448; rounding order of the fused add).
+
+**Speed, clock-normalized** (`mode_ab.py`, book 48, 105k tokens, cold prefill, 2 rounds, order reversed in round 2):
+
+| mode | Gcycles | vs cand6 |
+|---|---|---|
+| cand6 (bf16 + dce1 + dce2) | 60.8 (60.6 / 61.1) | 1.000 |
+| + fill24 | 52.4 (52.4 / 52.4) | 0.861 |
+| + fill20 | 47.3 (47.4 / 47.2) | **0.777** |
+| + fill16 | 42.3 (42.3 / 42.4) | 0.696 |
+
+→ −22 % prefill at S = 20 with phase 1 alone (cumulative vs cand5 at 105k: 0.871 × 0.777 ≈ 0.68). Running: all 10 sample books × {base, fill24, fill20} (`results/lf_all10.jsonl`) to see how often a summary degrades.
+
+### 2026-12-07 (night, 2) — where the blocked time sits, and `AISC_SOFT_ADMIT` (built, not yet measured)
+
+**Per-book timeline of the S2 run** (`prof_c6_S2_s1p5`, cand6, k = 1.5; times in seconds from the start, reconstructed from the generator's arrival offsets + TTFT / e2e). "summary first token" = end of the book's cold prefill; a book's KV stays referenced until its summary (600–950 tokens) has finished.
+
+| book | tokens | arrives | summary first token | previous book's summary done | books still referenced when the previous prefill ended | waits for memory |
+|---|---|---|---|---|---|---|
+| 5 | 144k | 7 | 85 | – | – | – |
+| 14 | 208k | 70 | 279 | 110 | 5 (144k) → 353k > 291k | 85 → 110 (25 s) |
+| 32 | 74k | 109 | 363 | 315 | 14 (208k) → 282k + suffixes | 279 → 315 (36 s) |
+| 39 | 76k | 183 | 421 | 451 | 32 → 150k | no (prefills alongside the decode) |
+| 43 | 180k | 268 | 613 | 530 | 32 + 39 → 330k | 421 → 451 (30 s) |
+| 48 | 105k | 461 | 719 | 643 | 43 → 285k + suffixes | 613 → 643 (30 s) |
+| 86 | 118k | 541 | 817 | 846 | 48 → 223k | no |
+| 114 | 100k | 585 | 925 | 884 | 48 + 86 → 322k | 817 → 846 (29 s) |
+| 134 | 71k | 680 | 982 | 1018 | 114 → 171k | no |
+| 147 | 121k | 736 | 1110 | 1017 | 114 + 134 → 292k | 982 → 1017 (35 s) |
+
+→ six of ten books wait 25–36 s each for a summary to finish: **≈ 185 s of 1144 s (16 %)**, consistent with the ~2500 surplus decode-only steps. In those intervals the GPU runs single-stream decode steps (bandwidth-bound, ~60 ms each) while 70–260k tokens of the pool are free. (S1 at k = 3 is unaffected: the last request finishes 0.8 s after the last arrival, QPS is at the generator's ceiling.)
+
+**`aisc_patches/softadmit.py` (`AISC_SOFT_ADMIT=1`, experimental).** When upstream's whole-prompt gate rejects the head of the queue, admit it anyway if nobody else is prefilling and ≥ 512 blocks are usable; hold it back for a step (`next_decode_eligible_step`) whenever its next chunk would leave less than `reserve + 256` blocks free, where reserve = what the other running requests still need for prompt + max_tokens (+ parked loads). One such request at a time; while it is unfinished, other admissions must fit next to the running requests' remaining needs. It is never preempted by construction; scheduling only, outputs unchanged. Review note: `get_num_blocks_to_allocate(apply_admission_cap=False)` *records Mamba checkpoints* as a side effect — helpers must call the `True` variant. Test plan: micro-scenario `scripts/lab/soft_test.py` (book 5 then 48 on the 4 GiB lab pool), then S2 A/B and S1 on the production config.
+
+### 2026-12-07 (night, 3) — late-layer fill rejected; soft admission works in the micro-scenario
+
+**Late fill, real implementation, sample books** (`results/lf_all10.jsonl`; stopped after 5 of 10 books because the verdict was clear). Score = official ROUGE-Lsum vs gold; base = cand6 on the same server.
+
+| summary of book | cand6 | fill24 | fill20 |
+|---|---|---|---|
+| 32 | 0.444 | 0.385 | 0.448 |
+| 134 | 0.434 | 0.439 | 0.440 |
+| 39 | 0.413 | 0.391 | 0.365 |
+| 114 | 0.422 | 0.381 | **0.132** (repetition loop "Dr. Dr. Dr. …" until max_tokens) |
+| 48 | 0.377 | 0.349 | 0.311 |
+| mean | 0.418 | 0.389 (0.93×) | 0.339 (0.81×) |
+
+- All 25 next / blank answers are character-identical to cand6 in both modes: verbatim retrieval does not need the late layers of far-away tokens.
+- Summaries do: S = 20 produced a degenerate summary on 1 of 5 books (31 % of cand6 → below the 60 % per-request floor), after S = 16 had done so in the emulation on book 5. S = 24 never collapsed but is lower on 4 of 5 books, and on book 114 it invents a title and narrator name ("Mrs. Mary E. Brown (Pseudonym: Mila)") where cand6 gives the in-text (renamed) "Kerry Julian" — the binding of the dataset's replaced names is exactly what the skipped late-layer K/V carry.
+- **Verdict: rejected.** −14 % (S = 24) to −22 % (S = 20) prefill is not worth a per-request failure probability of this size (one request below 60 % invalidates a submission), independent of the unanswered rule question. `latefill.py` stays in the tree as an experiment only. RidgeFill's "+0.006 nats at S = 20" does not transfer to long-form generation with the 60 % floor.
+
+**Soft admission, first live runs** (lab server: 4 GiB pool = 204 blocks, no cache-aware admission, no host offload; `scripts/lab/soft_test.py 5 48`: summary of book 5 (144k), at its first token the summary of book 48 (105k) + two siblings of 5 + one sibling of 48).
+
+- First attempt never triggered: **a KV block is 1088 tokens here, not 64** (the hybrid model's unified block = the linear-attention state interval; FlashInfer's 64-token pages are a sub-unit). The production pool is only ~267 blocks; my headroom of 256 "blocks" was the whole pool. Constants are now in real blocks: headroom 16, minimum usable room 32, per-request slack 2.
+- With that fixed: `soft: #1 admitted early (105032 prompt tokens; 74 blocks free, 22 reserved)`, held 310 steps while book 5's summary decoded, 0 errors, no preemption.
+
+| lab micro-scenario | book 48 summary first token | siblings of book 5 TTFT | everything done |
+|---|---|---|---|
+| upstream gate (FCFS lab config) | 210.7 s | 257 s (stuck behind the blocked book, then book 5 was evicted and re-prefilled) | 421 s |
+| soft admission | 189.2 s | 2.2 s | 227.5 s |
+
+The lab baseline is worse than production would be (production puts cached siblings first), so the real measure is the S2 A/B on the production config (`sa_soft_S2_k1.5` vs `sa_base_S2_k1.5`, running).
+
+**S2 A/B on the production config** (cand6 image + working-tree plugin, k = 1.5, back to back, soft run first; 280 W power limit):
+
+| run | duration | norm. req/s | TTFT mean / max | TPOT mean / max | worst TTFT / solo (size-aware) | worst TPOT / solo | err | acc |
+|---|---|---|---|---|---|---|---|---|
+| `sa_base_S2_k1.5` (cand6) | 1199 s | 0.0751 | 273 / 428 s | 121 / 596 ms | 10.7× (9.6×) | 5.6× | 0 | 0.849 |
+| `sa_soft_S2_k1.5` (+ soft admission) | 1168 s | 0.0770 | 255 / 397 s | 147 / 573 ms | 9.9× (8.8×) | 5.6× | 0 | 0.844 |
+
+- 5 early admissions, 0 preemptions, no error path taken. The lead builds up book by book (summary first token earlier by 3, 7, 9, 9, 21, 26, 25, 28, 28, 31 s).
+- **−2.6 % duration, worst TTFT ratio −8 %** — far less than the 16 % of blocked time, for a structural reason: the early start can only use `free − reserve − headroom` blocks (51, 21, 39, 45, 33 blocks = 20–45 % of the book), then it is held until the previous summary releases its book; and the first blocks of a prefill are the cheap ones (attention cost grows with position). Each event moves ~5 s of work into the blocked interval. The summaries that share steps with the early chunks decode slower (TPOT mean 121 → 147 ms; the worst ratio is unchanged).
+- Upper bound with a tighter reserve is maybe 4 %. Queue (running): reversed-order repeat with headroom 8 (`sa2_*`), then S4 and S1 with soft admission (must be neutral there).
+
+### 2026-12-08 (00:30–01:30) — soft admission: no gain; found a real error source (HTTP keep-alive race) → cand7
+
+**Soft admission, reversed-order repeat** (headroom 8 blocks):
+
+| pair | 1st run | 2nd run |
+|---|---|---|
+| A (12-07 23:00) | soft: 1168 s, TTFT max 397 s, TPOT mean 147 ms | base: 1199 s, 428 s, 121 ms |
+| B (12-07 23:40) | base: 1168 s, TTFT max 396 s, TPOT mean 126 ms | soft (headroom 8): 1198 s, 423 s, 158 ms |
+
+→ the 2.6 % of pair A was an **order effect** (the second run of a back-to-back pair is ~30 s slower: heat). Soft admission: 0 ± 1 % on throughput and TTFT, summary TPOT +25 %, worst TPOT ratio 5.7× → 6.1×. **Dropped** (7 early admissions, no error, no preemption — it works, it just does not pay: the early part of a prefill is small and cheap, and the decoders it shares steps with slow down by about what is gained). `softadmit.py` stays in the tree as an experiment. Method note: A/B on this machine must be ABBA or interleaved; a single ordered pair shows ±2.6 %.
+
+**An error in the baseline arm.** `sa2_base_S2_k1.5` (= cand6 as submitted): `en_sum/48/0` failed after 3 ms with `ServerDisconnectedError: Server disconnected`; the server log shows nothing and the other 59 requests are fine. Reconstructed timeline: another response (`en_sum_next/39/0`) had finished **5.011 s** before this request was sent. uvicorn closes an idle keep-alive connection after `VLLM_HTTP_TIMEOUT_KEEP_ALIVE` = 5 s; the official client (one `aiohttp` session, pooled connections, client-side keep-alive 15 s) reused that connection at the moment the server closed it.
+
+- Reproduction (`scripts/lab/keepalive_race.py`, 16 sessions, tiny requests, next request sent 5.000 s ± 15 ms after the previous response): **44 / 640 failed** (38 `ServerDisconnectedError`, 6 `ClientOSError`), all at delays 4.993–5.000 s → a window of ~2 ms per released connection.
+- With `VLLM_HTTP_TIMEOUT_KEEP_ALIVE=3600`: **0 / 640** at 5 s, 0 / 192 at 15 s ± 30 ms (the client's own keep-alive limit: the client closes, no race).
+- Exposure: one hit in roughly 2400 local requests so far (≈ 2 ms × the rate at which responses complete ≈ 2 × 10⁻⁴ per request). For the 60-request sample ≈ 1 % per evaluation, for a 600-request hidden run ≈ 10 % — and one failed request invalidates the submission. Every vLLM-default submission (v0.4.0–v0.6.0 included) carries this.
+- **cand7 = cand6 + `export VLLM_HTTP_TIMEOUT_KEEP_ALIVE=3600` in `entrypoint.sh`** (image built as cand6's layers + the new entrypoint; plugin files byte-identical to cand6). Validation running: race test on the image as shipped, then S1 and S2 (`c7_*`).
+
+**How stable are the scores run to run? (71 past runs, sample books, all candidates)** Motivation: the 60 % floor is per request against *one* baseline run.
+
+- next / blank answers: deterministic. 3478 samples, every request always gets the same score (the nine apparent exceptions are S5 / S7 runs where the same id is a different question).
+- Summaries drift with the batch pattern (which rows share a step changes GEMM rounding → a near-tie flips → different text), but each (image, scenario) pair reproduces its own text exactly. Spread per book: min / median / max = 0.394 / 0.417 / 0.454 (114), 0.400 / 0.442 / 0.483 (134), 0.288 / 0.338 / 0.393 (43), 0.259 / 0.347 / 0.446 (5), **0.229 / 0.357 / 0.446 (48)**.
+- **Book 48 is the fragile one**: in 22 of 64 runs the summary enters a self-correction loop about the original (memorized) character names ("… Edward? No, the text states …") and runs to max_tokens: 0.229–0.342 instead of 0.35–0.45. cand6 under S2 lands on the 0.229 variant every time (3 of 3 runs), under S1 on a clean 0.377. Against a clean baseline draw (0.38–0.45) the 0.229 variant is 51–60 % → at or below the floor. Rough odds for this book: P(our 0.229-type loop) ≈ 6 % × P(baseline clean) ≈ 65 % ≈ 3–4 % per evaluation, larger if the hidden set has more such books (book 62: 0.207 vs 0.348 in two runs).
+- This is the model's own instability on that prompt, not something FP8 / MTP / our patches add (MTP verification is greedy-exact; the loop also appears in cand2–cand5). Nothing exact can remove it; a server-side repetition penalty would, but it changes the model's outputs — a question for the organizers, not something to ship unasked.
+
+**cand7 validation** (image as the evaluation starts it, no arguments; 2026-12-08 00:50–01:50):
+
+| check | result |
+|---|---|
+| keep-alive race, 640 requests at 5.000 s ± 15 ms idle | **0 failed** (cand6-equivalent default: 44 failed) |
+| `c7_S1_k3` | 0 errors, 1663 s → norm. 0.1083, acc 0.8527, TTFT mean / max 43 / 178 s, worst TTFT 4.5×, worst TPOT 5.7×, peak 23.1 GiB |
+| `c7_S2_k1.5` | 0 errors, 1172 s → norm. 0.0768, acc 0.8492, TTFT 255 / 401 s, worst TTFT 10.0× (size-aware 8.9×), worst TPOT 5.4×, peak 23.1 GiB |
+
+Same performance as cand6 (as expected: only the HTTP keep-alive setting differs). Running overnight: `c7_all86_k3` — all 86 servable books of the dataset (516 requests, k = 3), host memory sampled every minute.
+
+**Full-dataset soak of cand7** (`c7_all86_k3`, 2026-12-08 01:55–05:57; all 86 servable books in book order, 516 requests, k = 3, 4 h 02 min):
+
+- **0 errors of 516**; server log: 519 × HTTP 200, no 4xx / 5xx, no traceback, no CUDA error, no preemption.
+- Peak GPU 23.2 GiB (server), host memory of the container flat at 70.5 GiB from the first hour on (the 64 GiB offload store, no growth).
+- Accuracy 0.842 (local reference), normalised rate 0.1068 (ceiling 0.1083).
+- TTFT: 9 of 516 requests exceed 10 x the size-aware solo estimate (worst 12.5 x; books 55, 62, 64, 65, 67 — a run of consecutive long books, mean prompt of the whole soak is 136k tokens against ~105k in the sample). 38 exceed 8 x. Same code path as v0.6.0 (cand7 only changes the keep-alive setting), so nothing new, but it shows the size of the margin under a harder book mix than the sample: a long-book cluster at the sample's arrival rate is already at the edge on this GPU.
+- **Submitted as v0.7.0** (2026-12-08 05:58 KST, digest `sha256:956260f5...c67d`).
+
+## 2026-12-08: third research round (three agents) and what it queued
+
+Reports: `papers/audit-prefill-path.md`, `papers/survey3-spec-decoding.md`, `papers/survey3-systems.md`.
+
+- **Prefill path audit**: the main model path is tight. What is left that is exact: the MTP head's tail on a prefill chunk that needs no draft (its MLP, the post-attention norm and the final norm are computed and thrown away, ~1.0-1.6 % of prefill) and the LM head on non-final chunks (0.2-0.4 %). Implemented the first as `AISC_DCE_MTP_TAIL` (`mtptail.py`, lab word `dce3`); A/B pending.
+- **Speculative decoding survey**: for summaries no model-free method lifts 1.7 tokens per step by more than ~10 %. The one route with a real upper bound is a longer draft (K = 2-3) made cheap: measured K = 2 gives 2.34 tokens per step but TPOT only -8 %, i.e. the second draft costs ~20 ms per step. Candidate cause: each extra draft runs the full 248k x 4096 LM head (2 GB of weights read per draft). A draft-only shortlist head (16-32k rows; verification keeps the full head, so outputs stay exact) would remove most of that. Step profile at K = 1 / 2 / 3 queued to confirm where the time goes before building it.
+- **Systems survey**: no public write-up of a comparable single-GPU serving contest found. Points at the same first priority (draft depth). Also: `--prefix-match-unit 64 --enable-mamba-shared-prefix-checkpoint` exist in this vLLM version; with one KV block = 1088 tokens for this model, sibling requests currently recompute up to 1087 tokens of shared prefix past the last full block. Finer matching would shorten the sibling suffix and the tail of the last request (which sets the S1 rate). Earlier note "not applicable" was a guess; S1 run on cand7 with the two flags queued (`pmu64_S1_k3`).
+

@@ -2,3 +2,4 @@ models/
 results/
 *.log
 .env
+__pycache__/

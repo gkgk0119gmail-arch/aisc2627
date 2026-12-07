@@ -24,6 +24,11 @@ export AISC_SJF=${AISC_SJF:-0} AISC_SJF_BOOKS=${AISC_SJF_BOOKS:-3}
 #  AISC_TOK_REUSE  API server: reuse the tokenization of a sibling prompt's shared prefix (exact, cut at a
 #                  pre-tokenizer boundary)
 export AISC_ATTN_BF16=${AISC_ATTN_BF16:-0} AISC_DCE=${AISC_DCE:-0} AISC_DCE_L31=${AISC_DCE_L31:-4096} AISC_TOK_REUSE=${AISC_TOK_REUSE:-0}
+# HTTP keep-alive: uvicorn closes an idle connection after 5 s by default. A client that reuses a pooled connection
+# at that very moment (the official aiohttp client does, ~2 ms window) gets "Server disconnected" = a failed request
+# (seen once in ~2400 local requests, reproduced with scripts/lab/keepalive_race.py: 44 / 640 at 5.000 s +- 15 ms,
+# 0 / 640 with this setting). Let the client be the side that closes idle connections.
+export VLLM_HTTP_TIMEOUT_KEEP_ALIVE=${VLLM_HTTP_TIMEOUT_KEEP_ALIVE:-3600}
 if [[ $AISC_MTP == 1 ]]; then KV_DEFAULT=5368709120; else KV_DEFAULT=5905580032; fi
 DEFAULT_ARGS=(
   --language-model-only

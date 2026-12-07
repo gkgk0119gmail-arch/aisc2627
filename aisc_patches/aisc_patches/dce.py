@@ -24,6 +24,9 @@ import os
 
 from . import _log, lab_mode
 
+REMAINING = {}   # sequence length after a scheduled prefill chunk -> prompt tokens still to come (also read by attn_i8)
+FILL = {"S": 0}  # set per step by latefill: main attention layers with index >= S are dead for this prefill chunk
+
 
 def enable():
     import torch
@@ -35,7 +38,7 @@ def enable():
     L31 = int(os.environ.get("AISC_DCE_L31", "0"))          # 0 = level 1 only; else margin in tokens
     NO_MTP = os.environ.get("AISC_DCE_MTP", "1") != "1"     # lab switch: keep the MTP kernel (level 2 alone)
     MTP_OFF = os.environ.get("AISC_DCE_MTP_OFF") == "1"     # lab switch: how much does the MTP attention matter?
-    st = {"broken": False, "kind": 0, "remaining": {}, "n": [0, 0, 0], "names": {}}
+    st = {"broken": False, "kind": 0, "remaining": REMAINING, "n": [0, 0, 0], "names": {}}
 
     # ---- scheduler: prompt tokens still to come after each scheduled prefill chunk -------------------------
     orig_schedule = Scheduler.schedule
@@ -77,12 +80,15 @@ def enable():
                           key=lambda n: [int(x) for x in n.replace(".", " ").split() if x.isdigit()])
             st["last_main"] = main[-1] if main else None
             impl._aisc_name = name
+            nums = [int(x) for x in name.replace(".", " ").split() if x.isdigit()]
+            impl._aisc_lidx = nums[0] if nums and k == 0 else -1
         if k == 0 and L31 and impl._aisc_name == st.get("last_main") and st.get("frozen"):
             return 2
         return k
 
     def forward(self, layer, *a, **kw):
         st["kind"] = k = kind_of(self, layer)
+        st["lidx"] = self._aisc_lidx
         if k == 1 and MTP_OFF:   # lab: the MTP head without any attention (also inside captured CUDA graphs)
             out = kw["output"] if "output" in kw else a[5]
             out.zero_()
@@ -104,6 +110,9 @@ def enable():
                 dead = (kind == 1 and not NO_MTP) or (kind == 2 and left >= L31)
             else:
                 dead = (kind == 1 and "dce1" in m) or (kind == 2 and "dce2" in m and left >= L31)
+            if FILL["S"] > 0 and kind != 1 and st.get("lidx", -1) >= FILL["S"]:
+                dead = True                                       # late-layer fill: only the K/V write of this layer is live
+                kind = 2
             if not dead or st["broken"]:
                 return self._aisc_inner.run(q, kv, *args, **kw)
             st["n"][kind] += 1
