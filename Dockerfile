@@ -12,4 +12,9 @@ ENV AISC_SJF=${AISC_SJF_DEFAULT}
 # cand6 compute patches: bf16 dequant-once attention + dead-computation elimination + tokenization reuse (cand6 = 1)
 ARG AISC_FAST_DEFAULT=0
 ENV AISC_ATTN_BF16=${AISC_FAST_DEFAULT} AISC_DCE=${AISC_FAST_DEFAULT} AISC_TOK_REUSE=${AISC_FAST_DEFAULT}
+# cand8: deadline-ordered admission + MTP tail skip (AISC_C8_DEFAULT=1), finer prefix hits (AISC_PMU_DEFAULT=64)
+ARG AISC_C8_DEFAULT=0
+ENV AISC_EDF=${AISC_C8_DEFAULT} AISC_DCE_MTP_TAIL=${AISC_C8_DEFAULT}
+ARG AISC_PMU_DEFAULT=0
+ENV AISC_PMU=${AISC_PMU_DEFAULT}
 ENTRYPOINT ["/opt/submission/entrypoint.sh"]

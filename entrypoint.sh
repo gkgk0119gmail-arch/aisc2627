@@ -24,6 +24,14 @@ export AISC_SJF=${AISC_SJF:-0} AISC_SJF_BOOKS=${AISC_SJF_BOOKS:-3}
 #  AISC_TOK_REUSE  API server: reuse the tokenization of a sibling prompt's shared prefix (exact, cut at a
 #                  pre-tokenizer boundary)
 export AISC_ATTN_BF16=${AISC_ATTN_BF16:-0} AISC_DCE=${AISC_DCE:-0} AISC_DCE_L31=${AISC_DCE_L31:-4096} AISC_TOK_REUSE=${AISC_TOK_REUSE:-0}
+# cand8 (each off unless the image default or the environment turns it on):
+#  AISC_EDF           inside the AISC_SJF gate, admit cold books earliest-deadline first (deadline = arrival +
+#                     S x solo time of that prompt, solo time self-calibrated) instead of most-stretched first
+#  AISC_DCE_MTP_TAIL  skip the MTP head's MLP and norms on prompt chunks that produce no draft (exact, needs AISC_DCE)
+#  AISC_PMU=N         prefix-cache match unit of N tokens with a shared-prefix state checkpoint (vLLM options):
+#                     a sibling request reuses the book up to the last N-token boundary instead of the last block
+export AISC_EDF=${AISC_EDF:-0} AISC_DCE_MTP_TAIL=${AISC_DCE_MTP_TAIL:-0}
+AISC_PMU=${AISC_PMU:-0}
 # HTTP keep-alive: uvicorn closes an idle connection after 5 s by default. A client that reuses a pooled connection
 # at that very moment (the official aiohttp client does, ~2 ms window) gets "Server disconnected" = a failed request
 # (seen once in ~2400 local requests, reproduced with scripts/lab/keepalive_race.py: 44 / 640 at 5.000 s +- 15 ms,
@@ -45,6 +53,9 @@ DEFAULT_ARGS=(
 if [[ $AISC_MTP == 1 ]]; then
   DEFAULT_ARGS+=(--speculative-config '{"method":"mtp","num_speculative_tokens":1}')
 fi
+if [[ $AISC_PMU != 0 ]]; then
+  DEFAULT_ARGS+=(--prefix-match-unit "$AISC_PMU" --enable-mamba-shared-prefix-checkpoint)
+fi
 if [[ $# -eq 0 ]]; then set -- "${DEFAULT_ARGS[@]}"; fi
 
 # GPU budget: the evaluation caps GPU memory at 24GiB (weights included), regardless of the physical card size.
@@ -56,7 +67,7 @@ free, total = torch.cuda.mem_get_info()
 budget = min(free, float(os.environ.get('GPU_BUDGET_GIB', '24')) * 2**30)
 reserve = float(os.environ.get('GPU_RESERVE_GIB', '0.3')) * 2**30
 print(f'{(budget - reserve) / total:.4f}')")
-echo "[entrypoint] gpu_memory_utilization=$GPU_UTIL AISC_EMBED_UVA=$AISC_EMBED_UVA AISC_FORCE_PSI=$AISC_FORCE_PSI AISC_MTP=$AISC_MTP AISC_SJF=$AISC_SJF/$AISC_SJF_BOOKS ATTN_BF16=$AISC_ATTN_BF16 DCE=$AISC_DCE/$AISC_DCE_L31 TOK_REUSE=$AISC_TOK_REUSE args: $* ${VLLM_EXTRA_ARGS:-}"
+echo "[entrypoint] gpu_memory_utilization=$GPU_UTIL AISC_EMBED_UVA=$AISC_EMBED_UVA AISC_FORCE_PSI=$AISC_FORCE_PSI AISC_MTP=$AISC_MTP AISC_SJF=$AISC_SJF/$AISC_SJF_BOOKS ATTN_BF16=$AISC_ATTN_BF16 DCE=$AISC_DCE/$AISC_DCE_L31 TOK_REUSE=$AISC_TOK_REUSE EDF=$AISC_EDF MTP_TAIL=$AISC_DCE_MTP_TAIL PMU=$AISC_PMU args: $* ${VLLM_EXTRA_ARGS:-}"
 # shellcheck disable=SC2086
 exec vllm serve "${MODEL_PATH:-/model}" \
   --served-model-name "${SERVED_MODEL_NAME:-submission}" \

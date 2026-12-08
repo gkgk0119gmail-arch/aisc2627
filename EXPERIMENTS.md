@@ -607,3 +607,191 @@ Reports: `papers/audit-prefill-path.md`, `papers/survey3-spec-decoding.md`, `pap
 - **Speculative decoding survey**: for summaries no model-free method lifts 1.7 tokens per step by more than ~10 %. The one route with a real upper bound is a longer draft (K = 2-3) made cheap: measured K = 2 gives 2.34 tokens per step but TPOT only -8 %, i.e. the second draft costs ~20 ms per step. Candidate cause: each extra draft runs the full 248k x 4096 LM head (2 GB of weights read per draft). A draft-only shortlist head (16-32k rows; verification keeps the full head, so outputs stay exact) would remove most of that. Step profile at K = 1 / 2 / 3 queued to confirm where the time goes before building it.
 - **Systems survey**: no public write-up of a comparable single-GPU serving contest found. Points at the same first priority (draft depth). Also: `--prefix-match-unit 64 --enable-mamba-shared-prefix-checkpoint` exist in this vLLM version; with one KV block = 1088 tokens for this model, sibling requests currently recompute up to 1087 tokens of shared prefix past the last full block. Finer matching would shorten the sibling suffix and the tail of the last request (which sets the S1 rate). Earlier note "not applicable" was a guess; S1 run on cand7 with the two flags queued (`pmu64_S1_k3`).
 
+
+## 2026-12-08 (morning): why the soak had TTFT violations, and deadline-ordered admission (`AISC_EDF`, experimental)
+
+Timeline of the soak (book arrivals every 167 s at k = 3): from book 29 on a backlog builds (long books 196k, 226k, 216k, 248k ...), and the cluster 49-56 (144k, 157k, 192k, 200k, 234k, 90k, 204k) pushes it to ~1300 s. TTFT ratio by book size in that stretch: long books 4.5-6.5 x, short books (55, 62, 64, 65, 67: 69k-101k) 10.1-12.5 x. First-token order was 55, 57, 62, **54 (234k)**, 63, **56 (204k)**, 65, 64, 67: the urgency rule (waiting time / tokens, "most stretched first") picked the long books that had waited longest, and each of them costs a short book 3-5 x of its own solo time.
+
+The limit is a deadline per request: arrival + 10 x solo(prompt length). Solo time grows faster than linearly (0.283 k + 0.00334 k^2 s), so a 234k book can wait 2490 s and a 69k book only 358 s. Earliest deadline first uses that; "most stretched so far" does not.
+
+Book-level replay of the soak's arrivals (`sim_policy.py`, single server, service = 1.1 x solo + 40 s, which reproduces the measured maximum 12.6 x and the 5 books above 10 x):
+
+| policy | max ratio | books > 10 x | mean ratio |
+|---|---|---|---|
+| arrival order | 17.9 | 9 | 4.1 |
+| shipped (waiting / tokens, gate 3) | 12.6 | 5 | 3.7 |
+| waiting / solo time | 11.8 | 1 | 3.3 |
+| shortest first | 13.6 (a long book) | 1 | 2.5 |
+| **earliest deadline, S = 10** | **9.2** | **0** | 3.0 |
+
+Flat for a deadline scale S of 7-12 in this calibration and 10-20 in two others (below ~8 it turns into arrival order, above ~30 into shortest-first); gate 2 or 3 both fine, gate 4 loses it.
+
+Implementation (`aisc_patches/edf.py`, `AISC_SJF=1 AISC_EDF=1`): same gate as before; cold books ordered by the deadline of their oldest waiting request, `arrival + S * scale * (k + 0.0118 k^2)` with S = 12 and `scale` (s per unit) measured on this server from completed cold prefills (median of the last 5; prior 0.2). The order now covers the first 96 waiting requests, not only the 16-request cache-aware window (a short book arrives far behind that window in a deep backlog); cached prefixes are still only looked up inside the window. Unit-tested against a fake scheduler (gate, deep backlog, cached-first, blocked request keeps its slot, idempotent, scale measurement).
+
+Test scenario chosen with the replay so that the two rules separate in ~45 min: books 46-67 (15 books) at k = 2.2 -> predicted max 17 x (shipped) vs 7 x (deadline). Queued: `edf_seg_k2.2`, `base_seg_k2.2`, then `edf_S2_k1.5`, `edf_S1_k3` for regressions.
+
+## 2026-12-08 (06:00-06:45): results of the queued experiments
+
+**Finer prefix hits** (`pmu64_S1_k3`: cand7 image + `--prefix-match-unit 64 --enable-mamba-shared-prefix-checkpoint`, vs `c7_S1_k3`):
+
+| | cand7 | + match unit 64 |
+|---|---|---|
+| errors / norm. rate | 0 / 0.1083 | 0 / 0.1083 |
+| TTFT mean / max | 43 / 178 s | 41 / 173 s |
+| TPOT mean / max | 56 / 413 ms | **40 / 184 ms** |
+| worst TPOT ratio | 5.7 x | **2.5 x** |
+| "next" answers: TPOT mean | 77 ms | 49 ms |
+| sibling TTFT median (hits) | 0.645 s | 0.562 s |
+| last request e2e | 0.864 s | 0.847 s |
+| peak GPU | 23.1 GiB | 23.2 GiB |
+
+All 50 next / blank answers identical; the 10 summaries differ as they always do when step composition changes (mean summary score 0.392 -> 0.401, 2 up > 0.02, 1 down). The gain is on the latency of whoever decodes while a sibling's suffix is prefilled (shorter suffix = shorter stall), i.e. TPOT margin, which can be traded for prefill share under overload. Config only, already in vLLM. Still to check before use: S2, the long-book segment, a soak.
+
+**MTP draft length, step profile** (book 32 summary, lab server; profiler syncs, so absolute times are inflated):
+
+| K | execute_model | MTP propose | acceptance per position | tokens / step |
+|---|---|---|---|---|
+| 1 | 60.0 ms | 4.6 ms | 0.737 | 1.74 |
+| 2 | 62.5 ms | 10.1 ms | 0.712, 0.473 | 2.18 |
+| 3 | 61.8 ms | 14.9 ms | 0.692, 0.442, 0.231 | 2.37 |
+
+One extra draft costs ~5 ms of propose (MTP layer + LM head), not the ~14 ms per step inferred earlier from client-side TPOT; the profile does not show where the rest went (the profiler's syncs hide the async overlap). A shortlist head can save at most ~3-4 ms of those 5 per draft. Under overload decode-only steps are ~6 % of GPU time, so the whole topic is worth <= 2 % there; parked behind the admission and prefix work.
+
+**MTP tail skip** (`AISC_DCE_MTP_TAIL`, book 48 cold prefill, ABBA, clock-normalised): 61.1 -> 60.2 Gcycles (**-1.5 %**), same output. Matches the audit's estimate. Candidate for the next image after a full-run output check.
+
+## 2026-12-08 (07:00-09:00): deadline-ordered admission, measured
+
+cand7 image + working-tree plugin, `AISC_EDF=1` vs shipped rule. TTFT ratio = TTFT / solo estimate of that prompt.
+
+| scenario | rule | errors | max ratio | requests > 6 x | mean ratio | TTFT mean | duration |
+|---|---|---|---|---|---|---|---|
+| books 46-67, k = 2.2 (90 req) | shipped | 0 | 8.3 | 24 | 3.47 | 262 s | 2024 s |
+| | **deadline** | 0 | **5.4** | **0** | **2.11** | 222 s | 2069 s |
+| S2 (k = 1.5, 60 req) | shipped (`c7_S2_k1.5`) | 0 | 8.9 | 12 | 3.99 | 255 s | 1172 s |
+| | **deadline** | 0 | **6.7** | **2** | **3.08** | 215 s | 1117 s |
+| S1 (k = 3) | deadline | 0 | 4.2 | - | - | 39 s | 1663 s (gate never fires: 0 activations, as shipped) |
+
+- Per book in the segment (shipped > deadline): 54 (234k) 1.4 > 5.0, 55 (90k) 7.3 > 2.7, 57 (102k) 4.8 > 1.2, 63 6.4 > 2.7, 64 7.3 > 2.5, 65 (69k) 6.9 > 3.8, 67 (75k) 8.3 > 3.6. The long book pays, as designed, and stays far inside its own limit.
+- The measured scale settles at 0.21-0.35 s per unit (solo fit: 0.283), i.e. the self-calibration works; the first sample of a run is low (prefill without competing decodes).
+- Duration: +2.2 % on the segment, -4.7 % on S2: the last book of the run differs (deadline order leaves a long one for the end). Opposite signs, same total output tokens (12.9k vs 13.4k, 9.9k vs 10.0k) -> treated as end-of-run composition, not a throughput change. TPOT unchanged (worst 7.7 x vs 7.8 x, 5.2 x vs 5.4 x).
+- The replay predicted the direction and the winner but overestimated the shipped rule's worst case here (17 x predicted, 8.3 x measured): the real server prefills two short books concurrently, the replay is strictly serial.
+- S1 note: 0.1082 vs 0.1083 is the 4th-decimal rounding on the last request's e2e (887 ms vs 864 ms; raw 0.108249 vs 0.108251), unrelated to the policy (inactive in S1).
+
+**Degenerate summaries (accuracy-floor risk, not ours to fix exactly).** In the soak 6 of 86 summaries ran to max_tokens; two are hard repetition loops: book 56 (0.065, in all 3 runs so far: "... is incorrect; the text provided is a novel titled ..." repeated 53 times) and book 54 (0.099 in the soak, a clean 0.366 in both segment runs), plus book 48's self-correction loop (0.318). Greedy decoding of this model on these prompts; whether a given run loops depends on rounding. If the baseline's run of such a book happened to be clean, the looping variant is below 60 % of it. Question for the organizers rather than something to patch (a repetition penalty would change outputs).
+
+## 2026-12-08 (09:00-09:50): finer prefix hits under S2, MTP tail skip over a full S1; cand8 built
+
+| run | errors | duration | norm. rate | TTFT mean / max | max TTFT ratio | TPOT mean / max | worst TPOT ratio |
+|---|---|---|---|---|---|---|---|
+| `c7_S2_k1.5` (cand7) | 0 | 1172 s | 0.0768 | 255 / 401 s | 8.9 | 118 / 537 ms | 5.4 x |
+| `pmu64_S2_k1.5` (cand7 + match unit 64) | 0 | **1085 s** | **0.0830** | **199 / 312 s** | **6.7** | **70 / 179 ms** | **2.5 x** |
+| `pmu64_S1_k3` | 0 | 1663 s | 0.1083 | 41 / 173 s | 4.4 | 40 / 184 ms | 2.5 x |
+| `pmutail_S1_k3` (+ MTP tail skip, working-tree plugin) | 0 | 1663 s | 0.1083 | 38 / 168 s | 4.2 | 40 / 184 ms | 2.5 x |
+
+- The prefix hit rate barely moves (82.8 % -> 83.0 % of prompt tokens), so the gain is not saved prefill work: it is the *shape* of a sibling's prefill step. With a 1088-token unit every sibling arrival costs the running decodes a step of up to ~1100 + suffix tokens; with 64 it is a short step. Decodes finish sooner (TPOT -41 %), their KV blocks are released sooner, the next book is admitted sooner (TTFT mean -22 %, duration -7 %). One run per arm; the soft-admission A/Bs put the repeatability of S2 at about +-1 %.
+- The admission gate still sees cold books with the 64-token unit (6 activations in both S2 runs).
+- MTP tail skip over a whole S1: 0 errors, all next / blank answers identical to the run without it, 6 summaries differ (step timing), accuracy 0.8539 vs 0.8542.
+
+**cand8** = cand7 + `AISC_EDF=1` + `AISC_DCE_MTP_TAIL=1` + `AISC_PMU=64` (`--prefix-match-unit 64 --enable-mamba-shared-prefix-checkpoint`), built from the working tree (`--build-arg AISC_C8_DEFAULT=1 --build-arg AISC_PMU_DEFAULT=64`, plus the cand6 args), image `aisc2627:cand8` (sha256:239f7c43...). Not submitted. Validation on the image as shipped is running: keep-alive race, `c8_S1_k3`, `c8_S2_k1.5`, `c8_seg_k2.2`, `c8_all86_k3`.
+
+## 2026-12-08 (09:50-16:00): cand8 validation on the image as shipped (no arguments, no mounts)
+
+Start: ready in 157 s, 23569 MiB after ready, all patches logged (`EDF=1 MTP_TAIL=1 PMU=64`). Keep-alive race test (5 s +- 15 ms idle gaps, 640 requests): 640 ok.
+
+| scenario | image | errors | duration | norm. rate | TTFT mean / max | max TTFT ratio (> 6 x) | TPOT mean / max | worst TPOT ratio | server peak |
+|---|---|---|---|---|---|---|---|---|---|
+| S1 (k = 3) | cand7 | 0 | 1663 s | 0.1083 | 43 / 178 s | 4.6 | 56 / 413 ms | 5.7 x | 23095 MiB |
+| | **cand8** | 0 | 1663 s | 0.1083 | 37 / 162 s | **4.1** | 37 / 169 ms | **2.3 x** | 23087 MiB |
+| S2 (k = 1.5) | cand7 | 0 | 1172 s | 0.0768 | 255 / 401 s | 8.9 (12) | 118 / 537 ms | 5.4 x | 23109 MiB |
+| | **cand8** | 0 | **1077 s** | **0.0835** | 190 / 382 s | **6.2** (1) | 73 / 237 ms | **2.6 x** | 23353 MiB |
+| books 46-67 (k = 2.2, 90 req) | cand7 | 0 | 2024 s | 0.0978 | 262 / 650 s | 8.3 (24) | 92 / 564 ms | 7.8 x | 23347 MiB |
+| | **cand8** | 0 | 2016 s | 0.0982 | 193 / 1180 s | **5.1** (0) | 75 / 289 ms | **3.1 x** | 23094 MiB |
+
+- No non-200 response, no traceback, no `edf: disabled`, no `mtptail` fallback in any run. Gate activations: 0 (S1), 5 (S2), 8 (segment).
+- The two parts add up as measured separately: S2 duration 1172 s (cand7) -> 1117 s (deadline order alone) / 1085 s (match unit alone) -> 1077 s (both). Duration over the sum of the ten books' solo prefill times (881 s): 1.33 -> 1.22, so what is left above pure cold prefill is ~20 % (decode-only steps, summaries decoding alongside, the tail).
+- Segment, max TTFT ratio per book (cand7 > cand8): 55 8.3 > 3.2, 62 5.1 > 2.1, 63 6.4 > 2.0, 64 7.3 > 1.7, 65 8.0 > 3.4, 67 8.3 > 2.0; the long book 54 (234k) 1.4 > 4.7 (waits 1180 s, its own limit is ~2500 s).
+- Outputs: all next / blank answers have the same score and length as cand7's in every run (50/50, 50/50, 75/75); summaries differ as usual (0/10, 1/10, 1/15 identical). Book 54's summary looped in the cand8 segment run (0.366 -> 0.097, 1200 tokens), as it did in the cand7 soak: the known run-to-run instability of that summary, not specific to this image (see the note on degenerate summaries).
+
+**Full-dataset soak** (86 books, 516 requests, k = 3, ~4 h; `c8_all86_k3` vs `c7_all86_k3`):
+
+| | cand7 | cand8 |
+|---|---|---|
+| errors / non-200 | 0 / 0 | 0 / 0 |
+| duration, norm. rate | 14494 s, 0.1068 | 14524 s, 0.1066 |
+| TTFT mean / max | 234 / 1297 s | **147** / 1664 s |
+| TTFT ratio: max, > 10 x, > 8 x, > 6 x, mean | 12.5, **9**, 38, 70, 2.39 | **6.5, 0, 0, 7**, 1.19 |
+| TPOT mean / max | 65 / 810 ms | **41 / 316 ms** |
+| worst TPOT ratio (out > 8 tokens) | 4.8 x | 3.5 x |
+| worst TPOT, outputs of <= 8 tokens | 810 ms | 316 ms |
+| accuracy (mean; summaries only) | 0.8420; 0.346 | 0.8410; 0.354 |
+| summaries at max_tokens / below 0.15 | 6 / books 54, 56 | 6 / book 56 |
+| server GPU peak | 23215 MiB | 23380 MiB |
+| host memory (container) | flat | flat at 70.5 GiB from the first hour on |
+
+- 20 gate activations, no fallback message, no traceback. The requests that were above 10 x with cand7 (books 55, 64, 65: 69-101k tokens behind a cluster of long books) are at <= 3.4 x; the worst now is book 62 (79k) at 6.5 x and the 248k book 40 at 6.0 x. The duration is the arrival span (ceiling), as before.
+- **Next / blank answers are not bit-stable over a run this long**: 6 of 430 differ between the two soaks (4 change the score: `next/64/2` 1.0 -> 0.08, `next/67/2` 1.0 -> 0.07, `next/136/0` 0.11 -> 1.0, `blank/141/1` 1.0 -> 0.75; a different option letter or quote). Wrong vs gold: 23 (cand7) and 24 (cand8) of 430, so neither image is "more wrong". In the 10-book sample (9 runs, 4 configurations) and in the 15-book segment (3 runs) the same comparison gives 0 differences, so the fragile questions are ~1 % of the full set and none is in the sample. (Runs of different scenarios cannot be compared this way: the question instances are rebuilt per scenario.)
+  Consequence for the 60 % per-request floor: any server that is not bit-identical to the baseline flips a near-tie multiple-choice answer now and then, and a flipped answer scores ~0.1 against a baseline 1.0. Same class as the looping summaries: a property of greedy decoding on near-ties, not of a particular change. Belongs in the question to the organizers (how the baseline's own run-to-run variation is treated).
+
+**Verdict**: cand8 passes everything cand7 passed, removes the TTFT violations of the soak, and halves the TPOT exposure. Ready to submit as v0.8.0 on approval (next slot: 2026-12-09).
+
+## 2026-12-08 (15:35-16:50): can the new TPOT margin buy prefill share? (no decode-only steps on cand8)
+
+cand8 image + `--prefill-schedule-interval 1` (every engine step may carry a prefill chunk), then cand8 unchanged again.
+
+| run | errors | duration | TTFT mean / max | max TTFT ratio | TPOT mean / max | worst TPOT ratio | worst TPOT, <= 8 tokens |
+|---|---|---|---|---|---|---|---|
+| `c8_S2_k1.5` (10:30) | 0 | 1077 s | 190 / 382 s | 6.2 | 73 / 237 ms | 2.6 x | 237 ms |
+| `c8psi1_S2_k1.5` (15:40) | 0 | 1087 s | 199 / 395 s | 6.4 | 115 / 398 ms | 4.6 x | 398 ms |
+| `c8b_S2_k1.5` (16:30, cand8 repeat) | 0 | 1139 s | 221 / 431 s | 6.7 | 88 / 294 ms | 2.5 x | 294 ms |
+| `c8_S1_k3` | 0 | 1663 s | 37 / 162 s | 4.1 | 37 / 169 ms | 2.3 x | 145 ms |
+| `c8psi1_S1_k3` | 0 | 1663 s | 41 / 172 s | 4.4 | 52 / 332 ms | 4.6 x | 309 ms |
+
+- **Rejected.** Dropping the decode-only steps sits between the two cand8 runs on duration (1087 s vs 1077 / 1139 s), i.e. at most ~2 % and inside the spread, and it costs most of the TPOT margin just gained (2.5 x -> 4.6 x, short answers 237 -> 398 ms). Interval 2 stays.
+- **The same image repeats S2 within 5.8 %** here (1077 s in the morning, 1139 s after six more hours of load), wider than the +-1 % seen between back-to-back runs. So the S2 duration gain of cand8 over cand7 (1172 s, one run at 05:00) is somewhere between 3 % and 8 %; the latency ratios are the robust part (TPOT 2.5-2.6 x vs 5.4 x, TTFT 6.2-6.7 vs 8.9 in both cand8 runs).
+- All next / blank answers identical across the three S2 runs and the S1 runs.
+
+## 2026-12-08 (16:55-19:25): cand8 over the rest of the scenario matrix
+
+Image as shipped. Reference rows: cand6 (`v6_c6_*`, = cand7 for these) and, for the shuffled order, cand4 (`c4img_S1shuffle_s3`, the only earlier run of that scenario).
+
+| scenario | image | errors | norm. rate | duration | TTFT mean / max | max TTFT ratio (> 10 x) | TPOT mean / max | worst TPOT ratio |
+|---|---|---|---|---|---|---|---|---|
+| S4 interleaved | cand6 | 0 | 0.1082 | 1663 s | 213 / 1053 s | 13.5 (3) | 70 / 277 ms | 3.8 x |
+| | **cand8** | 0 | 0.1082 | 1663 s | 141 / 1043 s | **5.8** (0) | 42 / 182 ms | 3.2 x |
+| shuffled order | cand4 | 0 | 0.1082 | 1664 s | 297 / 869 s | 20.0 (8) | 126 / 826 ms | 4.5 x |
+| | **cand8** | 0 | 0.1082 | 1663 s | 192 / 1033 s | **5.2** (0) | 74 / 268 ms | 3.7 x |
+| S5 long books | cand6 | 0 | 0.0863 | 2086 s | 431 / 684 s | 7.1 (0) | 91 / 456 ms | 6.3 x |
+| | **cand8** | 0 | **0.0941** | **1913 s** | 290 / 951 s | **4.7** (0) | 53 / 210 ms | 2.9 x |
+| S6 burst of 12 | cand6 | 0 | 0.1082 | 1663 s | 74 / 328 s | 5.3 (0) | 65 / 431 ms | 5.9 x |
+| | **cand8** | 0 | 0.1083 | 1663 s | 61 / 298 s | 4.2 (0) | 43 / 199 ms | 2.6 x |
+| S7 short books, 2 x rate | cand6 | 0 | 0.2165 | 1247 s | 28 / 88 s | 2.3 (0) | 81 / 294 ms | 3.7 x |
+| | **cand8** | 0 | 0.2182 | 1237 s | 25 / 83 s | 2.3 (0) | 53 / 197 ms | 2.7 x |
+
+- No non-200, no traceback, no fallback in any of the five. Server peak 23.09-23.36 GiB as before. Gate activations 3 / 5 / 7 / 0 / 0.
+- S4 was the one scenario where the shipped rule still left requests above 10 x (13.5 x); deadline order brings it to 5.8 x. S5 (ten books of 212-262k) is 8 % shorter; the cand6 runs are from the day before (before the reboot and the power limit), so read the duration as "not worse".
+- Next / blank answers vs the reference image, same scenario: S4 0 of 50 differ; shuffled 1 (`blank/14/1` 0.6 -> 0.75); S5 1 (`next/128/0` 0.07 -> 1.0); S6 1 (`blank/14/1` 1.0 -> 0.6: "the Lady Golda" instead of "Gallivespians", which every S1 / S2 run answers); S7 2 (`next/18/0`, `next/18/1` 0.21, 0.11 -> 1.0). Both directions, 4 of the 5 in cand8's favour. `blank/14/1` is a sample question, so the fragile ~1 % is not entirely outside the sample: it differs only in the two scenarios where a sibling can arrive before the book's prefix is cached (burst, shuffled order), which suggests (not verified) that the answer depends on whether the request prefilled the book itself or resumed from a cached prefix.
+
+## 2026-12-08 (19:30) - 12-09: sustained overload over the whole dataset (k = 2.2), cand8 then cand7
+
+`c8_all86_k2.2` (86 books, 516 requests, arrivals 1.36 x denser than the k = 3 soak, 3.2 h):
+
+- **6 errors**: all six requests of book 40 (248k tokens, the longest) hit the client's 3600 s total timeout without a first token. No non-200, no traceback, no fallback; 6 gate activations (the backlog never drains, so the gate stays on).
+- 131 of the 510 answered requests are above 10 x size-aware TTFT (max 14.6 x, mean 5.9; TTFT mean / max 695 / 3064 s). Norm. rate 0.0965, TPOT 77 / 338 ms (worst 4.0 x), accuracy 0.840, server peak 23.4 GiB, host memory flat.
+- Reading: this load is past what the server can carry (the queue grows for the whole run), and deadline order under an infeasible load serves every book right at its deadline: the answered requests pile up at ~14 x (= S x measured scale / solo fit = 12 x 0.33 / 0.283), and the book with the furthest deadline (12 x 0.33 x 974 units = 3860 s for 248k tokens) crosses the client timeout. A timeout always comes after a TTFT violation (10 x the solo time of the longest book is ~2800 s here), so there is no load at which errors appear while the SLO still holds; but errors and SLO misses may not be judged alike, so the long tail should be capped below the client timeout if cand7 does not show the same failure.
+- The measured scale drifts up under load (0.18 -> 0.33 s per unit), which stretches every deadline by the same factor.
+
+`c7_all86_k2.2` (same load, cand7, run right after):
+
+| | cand7 | cand8 |
+|---|---|---|
+| errors (client timeout 3600 s) | 6 (book 54, 234k) | 6 (book 40, 248k) |
+| requests above 10 x size-aware TTFT | 314 of 510 | **131** of 510 |
+| max / mean TTFT ratio | 44.7 / 15.5 | **14.6 / 5.9** |
+| by prompt size: mean ratio (requests > 10 x) | < 100k: 23.7 (135); 100-180k: 13.4 (143); > 180k: 7.0 (36) | 4.7 (24); 6.1 (67); 7.4 (40) |
+| TTFT mean / max (answered) | 1223 / 2786 s | **695** / 3064 s |
+| duration, norm. rate | 12438 s, 0.0902 | **11629 s, 0.0965** |
+| TPOT mean / max, worst ratio | 98 / 1289 ms, 5.1 x | 77 / 338 ms, 4.0 x |
+
+- The shipped rule loses one long book to the timeout as well, and breaks the limit for three times as many requests: at this load neither image holds the SLO, and cand8 is the better of the two on every row except the single longest wait. So the overload run is not a reason to hold cand8 back. -> **cand8 submitted as v0.8.0 (2026-12-09)**.
+- Still worth doing next: a cap on the deadline so that the longest book's first token leaves before the client timeout (it would have saved the 6 errors here: book 40 was held for its 3860 s deadline while books that arrived half an hour later were served), and a better rule for infeasible load than "everyone at its deadline".
+- Duration: cand8 6.5 % shorter over 516 requests (cand8 ran first; the order effect seen so far is ~2.6 %), in line with the 3-8 % of the S2 runs.
