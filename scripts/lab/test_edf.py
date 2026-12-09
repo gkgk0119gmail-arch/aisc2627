@@ -51,3 +51,15 @@ before=list(s.waiting); s._reorder_waiting_by_cached_prefix(); print("stable:", 
 s=Scheduler(); r=R("X",100000,now-50,comp=2176); s.running=[r]; s._reorder_waiting_by_cached_prefix()
 r._aisc_pf[0]-=30.0; r.num_computed_tokens=100000; s._reorder_waiting_by_cached_prefix()
 
+# 6. deadline cap (AISC_EDF_CAP): a 248k book that has waited 2300 s goes before later short books
+def fresh(env):
+    os.environ.update(env)
+    class Sch(Scheduler): pass
+    Sch._reorder_waiting_by_cached_prefix=lambda self: setattr(self,"upstream",getattr(self,"upstream",0)+1)
+    m1.Scheduler=Sch; edf.enable(lambda f,*a: None); return Sch
+for capv,want in (("0",["S1","M1","M2","L"]),("2700",["L","S1","M1","M2"])):
+    Sch=fresh({"AISC_EDF_PRIOR":"0.33","AISC_EDF_CAP":capv})
+    s=Sch(); s.waiting.extend(mk("L",248000,2300)+mk("M2",150000,150)+mk("S1",69000,60)+mk("M1",101000,200)); s._reorder_waiting_by_cached_prefix()
+    got=[k for k,_ in itertools.groupby(r.book for r in s.waiting)]
+    print("cap %s order:"%capv, got); assert got==want, (got,want)
+print("all cap checks passed")

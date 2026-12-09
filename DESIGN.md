@@ -24,7 +24,7 @@ Status: draft, being filled from `papers/*.md` and `EXPERIMENTS.md`. Sections ma
 
 Time budget per book on the A100 (estimate, see papers/flashattention2.md): a 150k-token book ≈ 2.0e15 GEMM + 1.5e15 attention FLOP → ~20–25 s; a 200k book ~30–35 s; the 1200-token summary decode ≈ 1200 × ~15–20 ms ≈ 20 s. Books arrive every ~55 s → the sample leaves ~50 % headroom; at 2× load there is none unless prefill and decode overlap perfectly.
 
-## 3. Architecture (submitted v0.8.0 = cand8 = cand7 + deadline-ordered admission + prefix match unit 64 + MTP tail skip; v0.7.0 = cand7 = cand6 + HTTP keep-alive 3600 s; v0.6.0 = cand6 = cand5 + exact BF16 attention + DCE + tokenization reuse; v0.5.0 = cand5 = cand4 + gated urgency admission; v0.4.0 = cand4 = cand3 + MTP; cand3 = fallback without MTP)
+## 3. Architecture (submitted v0.9.0 = cand9 = cand8 + interior prefix-match boundaries (sibling resume at the shared-prefix junction) + deadline cap 3000 s; v0.8.0 = cand8 = cand7 + deadline-ordered admission + prefix match unit 64 + MTP tail skip; v0.7.0 = cand7 = cand6 + HTTP keep-alive 3600 s; v0.6.0 = cand6 = cand5 + exact BF16 attention + DCE + tokenization reuse; v0.5.0 = cand5 = cand4 + gated urgency admission; v0.4.0 = cand4 = cand3 + MTP; cand3 = fallback without MTP)
 
 ```
 client ──SSE──> vLLM v0.34 OpenAI server
@@ -88,6 +88,7 @@ See `scripts/scenarios.md` for definitions. Fill one row per candidate × scenar
 | **cand6** = cand5 + ATTN_BF16 + DCE(L31 4096) + TOK_REUSE | **0.1083** (cand5 0.1082), TTFT 5.1×, TPOT 5.9×, acc 0.854 ✓ | **k=1.5: 0.0717** (cand5 0.0706 b2b), TTFT mean 292 s (−10 %), size-aware 8.3×, TPOT 6.0× ✓ | | 0.1082 (= cand5), TTFT max 1053 s ✓ | **0 err (227k), 0.0863**, TPOT 6.3× ✓ | 0.1082, TTFT 8.2× ✓ | **0.2165**, TTFT 2.2×, TPOT 3.7× ✓ |
 | **cand7** = cand6 + keep-alive 3600 s -> **submitted v0.7.0 (2026-12-08)** | **0.1083**, TTFT 4.5x, TPOT 5.7x, acc 0.853 ✓; keep-alive race 0 / 640 (cand6 default 44 / 640); all 86 books (516 req): 0 err, 9 req > 10x size-aware TTFT | k=1.5: 0.0768, TTFT 10.0x (size-aware 8.9x), TPOT 5.4x ✓ |  |  |  |  |  |
 | **cand8** = cand7 + deadline-ordered admission (`AISC_EDF`) + prefix match unit 64 (`AISC_PMU`) + MTP tail skip -> **submitted v0.8.0 (2026-12-09)** | **0.1083**, TTFT 4.1x, TPOT 2.3x, acc 0.854 ✓; keep-alive race 0 / 640; all 86 books (516 req): 0 err, **0 req > 10x** size-aware TTFT (max 6.5x), worst TPOT 3.5x | k=1.5: **0.0835**, TTFT 9.5x (size-aware 6.2x), TPOT 2.6x ✓ |  |  |  |  |  |
+| **cand9** = cand8 + interior prefix-match boundaries (`AISC_FINE_HITS`: siblings resume at the shared-prefix junction) + deadline cap 3000 s (`AISC_EDF_CAP`) -> **submitted v0.9.0 (2026-12-10)** | **0.1083**, TTFT 4.3x, TPOT 2.2x; **last request 0.28 s** (cand8 0.84 s); keep-alive race 0 / 640; all 86 books: 0 err, 0 req > 10x (max 7.3x), TPOT 3.3x | k=1.5: 0.0824, size-aware TTFT 6.5x, TPOT 3.1x ✓ |  | 0.1083, TTFT 5.6x, TPOT 3.0x, last request 0.38 s ✓ | 0 err, 0.0991 (cand8 0.0941), TTFT 4.4x ✓ | 0.1083, TTFT 4.1x ✓ | 0.2196, TTFT 2.0x, TPOT 2.5x ✓ |
 | **cand3** = FP8 + offload64 + caw16 + FORCE_PSI 2 | **0.1082, TTFT 4.3×, TPOT 6.8×** ✓ | **0.0766, TTFT 9.6×, TPOT 6.7×** ✓ | | **0.1082, TPOT 5.6×** ✓ (TTFT max 946 s) | | | |
 
 ## 6. Paper → design mapping (from `papers/*.md`)

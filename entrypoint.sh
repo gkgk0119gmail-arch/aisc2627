@@ -32,6 +32,13 @@ export AISC_ATTN_BF16=${AISC_ATTN_BF16:-0} AISC_DCE=${AISC_DCE:-0} AISC_DCE_L31=
 #                     a sibling request reuses the book up to the last N-token boundary instead of the last block
 export AISC_EDF=${AISC_EDF:-0} AISC_DCE_MTP_TAIL=${AISC_DCE_MTP_TAIL:-0}
 AISC_PMU=${AISC_PMU:-0}
+# cand9 (off unless the image default or the environment turns it on):
+#  AISC_FINE_HITS=1   needs AISC_PMU: register the interior match-unit boundaries of the prompt's last blocks, so the
+#                     first sibling of a book detects the shared-prefix junction and caches the state there; later
+#                     siblings then compute only their question instead of everything since the last full block
+#  AISC_EDF_CAP=sec   needs AISC_EDF: a cold book's deadline is at most "first token within <sec> of arrival" (keeps
+#                     the longest books ahead of the client's 3600 s timeout under sustained overload); 0 = no cap
+export AISC_FINE_HITS=${AISC_FINE_HITS:-0} AISC_EDF_CAP=${AISC_EDF_CAP:-0}
 # HTTP keep-alive: uvicorn closes an idle connection after 5 s by default. A client that reuses a pooled connection
 # at that very moment (the official aiohttp client does, ~2 ms window) gets "Server disconnected" = a failed request
 # (seen once in ~2400 local requests, reproduced with scripts/lab/keepalive_race.py: 44 / 640 at 5.000 s +- 15 ms,
@@ -67,7 +74,7 @@ free, total = torch.cuda.mem_get_info()
 budget = min(free, float(os.environ.get('GPU_BUDGET_GIB', '24')) * 2**30)
 reserve = float(os.environ.get('GPU_RESERVE_GIB', '0.3')) * 2**30
 print(f'{(budget - reserve) / total:.4f}')")
-echo "[entrypoint] gpu_memory_utilization=$GPU_UTIL AISC_EMBED_UVA=$AISC_EMBED_UVA AISC_FORCE_PSI=$AISC_FORCE_PSI AISC_MTP=$AISC_MTP AISC_SJF=$AISC_SJF/$AISC_SJF_BOOKS ATTN_BF16=$AISC_ATTN_BF16 DCE=$AISC_DCE/$AISC_DCE_L31 TOK_REUSE=$AISC_TOK_REUSE EDF=$AISC_EDF MTP_TAIL=$AISC_DCE_MTP_TAIL PMU=$AISC_PMU args: $* ${VLLM_EXTRA_ARGS:-}"
+echo "[entrypoint] gpu_memory_utilization=$GPU_UTIL AISC_EMBED_UVA=$AISC_EMBED_UVA AISC_FORCE_PSI=$AISC_FORCE_PSI AISC_MTP=$AISC_MTP AISC_SJF=$AISC_SJF/$AISC_SJF_BOOKS ATTN_BF16=$AISC_ATTN_BF16 DCE=$AISC_DCE/$AISC_DCE_L31 TOK_REUSE=$AISC_TOK_REUSE EDF=$AISC_EDF/cap$AISC_EDF_CAP MTP_TAIL=$AISC_DCE_MTP_TAIL PMU=$AISC_PMU FINE_HITS=$AISC_FINE_HITS args: $* ${VLLM_EXTRA_ARGS:-}"
 # shellcheck disable=SC2086
 exec vllm serve "${MODEL_PATH:-/model}" \
   --served-model-name "${SERVED_MODEL_NAME:-submission}" \

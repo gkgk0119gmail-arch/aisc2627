@@ -239,7 +239,7 @@ def sched_prof():
 
     orig_schedule = Scheduler.schedule
     orig_update = Scheduler.update_from_output
-    C = ("prefill", "mixed", "dec_blocked", "dec_pending", "dec_free")
+    C = ("prefill", "mixed", "dec_blocked", "dec_blocked_fit", "dec_pending", "dec_free")
     acc = {c: [0.0, 0, 0, 0] for c in C}          # seconds, steps, prefill tokens, decode request-steps
     fifo = collections.deque()
     st = {"idle": 0.0, "last_end": None, "last_log": time.monotonic(), "start": None, "dhist": {}}
@@ -268,9 +268,24 @@ def sched_prof():
                         cat = "dec_pending"
                         head = self.waiting.peek_request()
                         free = self.kv_cache_manager.block_pool.get_num_free_blocks()
-                        need = (head.num_prompt_tokens - self.kv_cache_manager.get_num_cached_tokens(head)) // 64
+                        bs = self.block_size
+                        ncached = self.kv_cache_manager.get_num_cached_tokens
+                        need = -(-(head.num_prompt_tokens - ncached(head)) // bs)
                         if need > free:
                             cat = "dec_blocked"
+                            # would a later cold request fit right now (a candidate for backfilling)?
+                            seen = set()
+                            for i, w in enumerate(self.waiting):
+                                if i >= 96:
+                                    break
+                                n = w.num_prompt_tokens
+                                key = n // 2000
+                                if w is head or w.num_computed_tokens or n < 20000 or key in seen:
+                                    continue
+                                seen.add(key)
+                                if not ncached(w) and -(-n // bs) + 4 <= free:
+                                    cat = "dec_blocked_fit"
+                                    break
                     elif any(r.num_output_tokens == 0 for r in self.running):
                         cat = "dec_pending"
                     st["dhist"][d] = st["dhist"].get(d, 0) + 1
@@ -304,6 +319,72 @@ def sched_prof():
     Scheduler.schedule = schedule
     Scheduler.update_from_output = update_from_output
     _log("patch enabled: AISC_SCHED_PROF")
+
+
+def sib_trace():
+    """AISC_SIB_TRACE=1 (development only): one line per engine step for requests that start from a long cached
+    prefix (siblings of a computed book): what the scheduler gave them and when the step came back. Answers "why does
+    a cached sibling take 0.2 s for one book and 0.85 s for another"."""
+    import collections
+    import time
+
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    orig_schedule = Scheduler.schedule
+    orig_update = Scheduler.update_from_output
+    fifo = collections.deque()
+    seen = {}
+
+    def schedule(self, *a, **kw):
+        t0 = time.monotonic()
+        out = orig_schedule(self, *a, **kw)
+        try:
+            t = time.monotonic()
+            rows = []
+            for rid, n in out.num_scheduled_tokens.items():
+                r = self.requests.get(rid)
+                if r is None or r.num_prompt_tokens < 20000:
+                    continue
+                if rid not in seen:
+                    ps = getattr(r, "prefill_stats", None)
+                    loc = ps.num_local_cached_tokens if ps is not None else -1
+                    ext = ps.num_external_cached_tokens if ps is not None else -1
+                    if loc + ext < 20000:
+                        seen[rid] = None
+                        continue
+                    seen[rid] = t
+                    _log("sib %s first step: prompt %d cached local %d (mod1088 %d, mod64 %d) external %d junction %d "
+                         "waited %.0f ms other running %d", rid[-12:], r.num_prompt_tokens, loc, loc % 1088, loc % 64,
+                         ext, getattr(r, "shared_prefix_boundary", -1), (time.time() - r.arrival_time) * 1e3,
+                         len(self.running) - 1)
+                if seen[rid] is None:
+                    continue
+                rows.append((rid[-12:], n, r.num_computed_tokens, r.num_output_tokens))
+            if rows:
+                fifo.append((t, t - t0, rows, len(out.num_scheduled_tokens)))
+            else:
+                fifo.append(None)
+        except Exception as e:  # noqa: BLE001
+            _log("sib_trace error %r", e)
+            fifo.append(None)
+        return out
+
+    def update_from_output(self, *a, **kw):
+        res = orig_update(self, *a, **kw)
+        try:
+            x = fifo.popleft() if fifo else None
+            if x is not None:
+                t, dt, rows, nreq = x
+                _log("sib step: sched %.1f ms, returned after %.0f ms, %d reqs in step | %s", dt * 1e3,
+                     (time.monotonic() - t) * 1e3, nreq,
+                     "; ".join("%s +%d -> computed %d, out %d" % row for row in rows))
+        except Exception as e:  # noqa: BLE001
+            _log("sib_trace error %r", e)
+        return res
+
+    Scheduler.schedule = schedule
+    Scheduler.update_from_output = update_from_output
+    _log("patch enabled: AISC_SIB_TRACE")
 
 
 def latefill():

@@ -20,6 +20,12 @@ Deadline of a waiting cold request:  arrival + S * scale * units(prompt tokens)
                from 10 to 20)
 A cold book's deadline is that of its oldest waiting request; requests of one book keep arrival order.
 
+AISC_EDF_CAP=<seconds> (default 0 = off; not in v0.8.0): no deadline later than the moment the request must
+start for its first token to leave within <seconds> of arrival, i.e. min(deadline, arrival + cap - scale *
+units). The official client gives up after 3600 s without counting the request as merely late; under a load
+the server cannot carry, plain deadline order holds the longest book for S x its solo time (3860 s for 248k
+tokens at the measured 0.33 s per unit) while later, shorter books are served (`c8_all86_k2.2`: 6 timeouts).
+
 Scope: the gate and the order look at the first AISC_EDF_SCAN (default 96) waiting requests instead of the
 16-request cache-aware window, because in a deep backlog a short book arrives far behind that window. Cached
 prefixes are still only looked up for the window (deepest first, as upstream); beyond it only requests of
@@ -46,6 +52,7 @@ def enable(_log):
     S = float(os.environ.get("AISC_EDF_S", "12"))
     prior = float(os.environ.get("AISC_EDF_PRIOR", "0.2"))
     scan = int(os.environ.get("AISC_EDF_SCAN", "96"))
+    cap = float(os.environ.get("AISC_EDF_CAP", "0"))
     debug = os.environ.get("AISC_EDF_DEBUG") == "1"
     orig_reorder = Scheduler._reorder_waiting_by_cached_prefix
     state = {"on": False, "n_on": 0, "samples": [], "scale": prior, "n_s": 0, "n_moves": 0}
@@ -123,7 +130,11 @@ def enable(_log):
             if cached[i]:
                 continue
             r = head[i]
-            d = r.arrival_time + scale * units(r.num_prompt_tokens)
+            u = units(r.num_prompt_tokens)
+            d = scale * u
+            if cap > 0:
+                d = min(d, max(cap - state["scale"] * u, 0.0))
+            d += r.arrival_time
             b = book_of(r)
             if d < deadline.get(b, float("inf")):
                 deadline[b] = d

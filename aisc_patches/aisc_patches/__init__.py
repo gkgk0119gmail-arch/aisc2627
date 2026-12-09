@@ -213,6 +213,11 @@ def register():
     elif os.environ.get("AISC_SJF") == "1":
         _sjf()
         _log("patch enabled: AISC_SJF (min cold books=%s)", os.environ.get("AISC_SJF_BOOKS", "3"))
+    if os.environ.get("AISC_FINE_HITS") == "1":  # experimental: siblings resume at the shared-prefix junction
+        from . import finehits
+        finehits.enable(_log)
+        _log("patch enabled: AISC_FINE_HITS (span %s, min junction gain %s)", os.environ.get("AISC_FINE_SPAN", "1088"),
+             os.environ.get("AISC_FINE_MIN_GAIN", "128"))
     if os.environ.get("AISC_TOK_REUSE") == "1":
         from . import tokreuse
         tokreuse.enable()
@@ -250,6 +255,9 @@ def register():
     if os.environ.get("AISC_SCHED_PROF") == "1":  # development only
         from . import lab
         lab.sched_prof()
+    if os.environ.get("AISC_SIB_TRACE") == "1":  # development only
+        from . import lab
+        lab.sib_trace()
     if os.environ.get("AISC_LAYER_PROF") == "1":  # development only
         from . import lab
         lab.layer_prof()

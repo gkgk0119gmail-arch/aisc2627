@@ -795,3 +795,160 @@ Image as shipped. Reference rows: cand6 (`v6_c6_*`, = cand7 for these) and, for 
 - The shipped rule loses one long book to the timeout as well, and breaks the limit for three times as many requests: at this load neither image holds the SLO, and cand8 is the better of the two on every row except the single longest wait. So the overload run is not a reason to hold cand8 back. -> **cand8 submitted as v0.8.0 (2026-12-09)**.
 - Still worth doing next: a cap on the deadline so that the longest book's first token leaves before the client timeout (it would have saved the 6 errors here: book 40 was held for its 3860 s deadline while books that arrived half an hour later were served), and a better rule for infeasible load than "everyone at its deadline".
 - Duration: cand8 6.5 % shorter over 516 requests (cand8 ran first; the order effect seen so far is ~2.6 %), in line with the 3-8 % of the S2 runs.
+
+## 2026-12-09 (02:20-03:20): overload step accounting on cand8; backfilling has no premise
+
+`AISC_SCHED_PROF=1` on cand8 (working-tree plugin mounted; the profiler's "does the head fit" test was in 64-token units, now in real 1088-token blocks, plus a new class `dec_blocked_fit` = decode-only step, head does not fit, but some other waiting cold book would fit right now). Step counts are reliable; the per-class seconds are still smeared across neighbouring steps under async scheduling (a 1088-token mixed step cannot take 0.12 s), so times below are steps x ~60 ms for decode-only steps.
+
+| run | prefill-only steps (tokens) | mixed steps (tokens, decode req-steps) | decode-only, head blocked by KV | ... and another book would fit | decode-only, cadence / other pending | decode-only, nothing waiting |
+|---|---|---|---|---|---|---|
+| `prof_c8_S2_k1.5` (1085 s) | 362 (756k) | 456 (463k, 578) | 2496 | **38** | 455 | 64 |
+| `prof_c8_seg_k2.2` (2059 s) | 735 (1534k) | 707 (720k, 1006) | 4691 | **3** | 376 | 0 |
+
+- Decode-only steps: 3053 in S2 (~180 s, 17 % of the run), 5070 in the segment (~300 s, 15 %). Almost all of them are "blocked" steps: one or two summaries decode, the pool (267 blocks) is held by their books, the head of the queue does not fit.
+- **Backfilling (admit a later book that fits while the head is blocked) is dead on arrival**: in 1.5 % / 0.06 % of the blocked steps is there a cold book that would fit. Deadline order has already served the short books; what waits behind a blocked head is at least as large.
+- What the blocked steps really are: of ~5300 decode request-steps in S2, 89 % run in decode-only steps and only 11 % ride on a prefill step. A decode-only step costs its ~60 ms floor (the weights are read once per step) whatever the pool does, so the 17 % is the price of the *number of engine steps decoding needs*, not of memory as such. It shrinks only with more tokens per step (longer MTP draft), more decodes per step (1705 of the 3053 steps carry a single request), or a cheaper step. Soft admission (12-07) and "no decode-only steps" (12-08) both failed for this reason: they move decode steps around, they do not remove any.
+- Hence the next measurement: MTP draft length 2 and 3 on cand8 under S2 (`k2_S2_*`, `k3_S2_*`, interleaved with K = 1), which was parked on a "<= 2 %" estimate that used a wrong share of decode-only time (6 % instead of 15-17 %). With the profiled 2.18 / 2.37 tokens per step against 1.74 the step count drops 20 / 27 %, i.e. up to 3-4 % of the run here, and more on the A100 where prefill is ~4 x faster and decode only ~1.7 x.
+
+## 2026-12-09 (03:25-06:10): MTP draft length 2 and 3 on cand8 (S2 overload, S1)
+
+cand8 image + `AISC_SCHED_PROF=1`, draft length overridden through `VLLM_EXTRA_ARGS` (the log shows 2 / 3 per-position acceptance rates, so the override is live). Run order: K2, K3, K1, K3, K2 (S2, k = 1.5), then K2, K3 (S1, k = 3). The three earlier cand8 S2 runs are K = 1 too.
+
+| S2 (k = 1.5) | duration (s) | norm. rate | TTFT mean / max (s) | TPOT mean / max (ms), worst ratio | decode-only steps | peak (MiB) |
+|---|---|---|---|---|---|---|
+| K = 1: `c8_S2`, `c8b_S2`, `prof_c8_S2`, `k1_S2_a` | 1077, 1139, 1099, **1142** (mean 1114) | 0.0835-0.0788 | 190-238 / 382-454 | 73-88 / 193-329, 2.5-2.7 x | 3053, 3566 (two profiled runs) | 23096-23353 |
+| K = 2: `k2_S2_a`, `k2_S2_b` | 1084, 1075 (mean 1080) | 0.0830, 0.0837 | 199 / 392, 199 / 386 | 81 / 257, 82 / 360, 2.2-2.3 x | 2646, 2750 | 23231, 23282 |
+| K = 3: `k3_S2_a`, `k3_S2_b` | 1082, 1102 (mean 1092) | 0.0832, 0.0817 | 203 / 395, 215 / 414 | 66 / 180, 67 / 235, 2.2 x | 2293, 2096 | 23276, 23284 |
+
+| S1 (k = 3) | duration | TTFT mean / max, ratio | TPOT mean / max, worst ratio | peak |
+|---|---|---|---|---|
+| K = 1 `c8_S1_k3` | 1663 | 37 / 162 s, 4.1 x | 37 / 169 ms, 2.3 x | 23087 |
+| K = 2 `k2_S1` | 1663 | 38 / 165 s, 4.1 x | 37 / 172 ms, 2.4 x | 23287 |
+| K = 3 `k3_S1` | 1663 | 36 / 158 s, 4.0 x | 27 / 117 ms, 1.5 x | 23276 |
+
+- 0 errors, no non-200 in all seven runs. Per-position acceptance: K = 2 0.70 / 0.41; K = 3 0.62 / 0.38 / 0.17 (last log window; mean accepted length 2.1-2.2 against 1.73 at K = 1).
+- The step count falls as predicted (decode-only steps -12 to -24 % at K = 2, -28 to -38 % at K = 3, depending on which of the two profiled K = 1 runs is the reference), **the run time does not follow clearly**: K > 1 runs are 1075-1102 s, K = 1 runs 1077-1142 s. Means differ by 2-3 %, the K = 1 spread alone is 6 %, and the rank test over the eight runs gives p ~ 0.17. Within this session the single K = 1 run is 4-5 % slower than its neighbours, but it is one run. Read: "not slower, perhaps 2-3 % faster under overload"; not a result yet.
+- TPOT: worst per-request ratio 2.2-2.3 x against 2.5-2.7 x under S2; at S1 K = 3 gives 1.5 x against 2.3 x (one run each). TPOT is not the binding limit (TTFT is), so this is margin, not rate.
+- Answers: all 50 next/blank answers of the K = 2 / K = 3 runs are identical to the three earlier cand8 runs. The same-session K = 1 run differs from all of them in `en_sum_blank/14/1` (the known near-tie question) - so that flip is not tied to the draft length. Summaries differ run to run as always (gold-score mean 0.38-0.40, minimum 0.33-0.35 at K > 1 against 0.23 in three of the four K = 1 runs: the looping summary of that book did not loop here; no claim that this is systematic).
+- Memory: peak 23231-23287 MiB against 23096-23353 MiB at K = 1: no visible cost.
+- Decision: draft length 3 is a candidate for cand9 only together with something that moves the rate; alone it does not justify a submission. Needs an interleaved repeat (K = 1 vs K = 3, >= 3 pairs) before it counts as a throughput gain.
+
+## 2026-12-09 (06:11-09:30): deadline cap under sustained overload (`c8cap_all86_k2.2`)
+
+cand8 image + working-tree plugin, `AISC_EDF_CAP=2700` (deadline = min(arrival + 12 x scale x units, arrival + 2700 - scale x units)), 86 books at k = 2.2, against `c8_all86_k2.2` (no cap).
+
+| | cand8 (no cap) | cap 2700 |
+|---|---|---|
+| errors | **6** (book 40, client timeout) | **0** |
+| requests > 10 x TTFT (size-aware), max | 131, 14.6 x | **208**, 23.9 x |
+| by prompt size: mean ratio (> 10 x) | < 100k: 4.7 (24); 100-180k: 6.1 (67); > 180k: 7.4 (40) | 8.3 (76); 7.2 (90); 7.3 (42) |
+| TTFT mean / max | 695 / 3064 s | 791 / 2775 s |
+| duration, norm. rate | 11629 s, 0.0965 | 11585 s, 0.0980 |
+| TPOT mean / max, worst ratio | 77 / 338 ms, 4.0 x | 75 / 357 ms, 4.0 x |
+| peak GPU | 23380 MiB | 23297 MiB |
+
+- The cap does what it is for: no request reaches the client timeout (longest first-token wait 2775 s, book 54, 234k; the target was 2700 s, so the overshoot is ~75 s). No non-200, no plugin error, 8 gate activations.
+- Its price at this load: the long books it pulls forward push short books back, 131 -> 208 requests over 10 x and the worst ratio moves from 14.6 x to 23.9 x (now on 76-86k books). At an infeasible load this is a trade of hard errors against more limit violations, not a fix; no order is.
+- When does it change anything: the cap shortens a deadline if 13 x scale x units > cap, i.e. for the largest book (974 units) and cap 3000 at a scale above 0.237 s/unit (the S1 runs reach 0.22-0.27, the overload run 0.33-0.37). A shortened deadline only changes the *order* against books whose own deadline lies between the capped and the uncapped value, which for that book (at scale 0.27, assuming units proportional to the solo-time fit) means a 70k book that arrived ~40 minutes later or a 200k book that arrived ~9 minutes later; in the runs that keep up (S1, S2: longest wait under 7 minutes) no such pair waits together. With 2700 the cap reaches down to ~175k-token books at scale 0.35; with 3000 only above ~190k.
+- Decision: ship the cap as insurance against timeouts with a value that displaces fewer books, **3000** (first token of the longest book by ~3075 s, leaving ~500 s for the answer). To be confirmed in the k = 2.2 soak of the next candidate image; not a reason for a submission by itself.
+
+## 2026-12-09 (09:30-11:00): why a cached sibling takes 0.2 s for one book and 0.85 s for another
+
+The last request of a run is a sibling of an already computed book (a blank question), and its latency is the tail that sets the 4th decimal of the rate when the system keeps up (sample: 60 / (554.0 + tail)). On cand8 it is 0.84 s locally (cand7: 0.86 s): the finer match unit did not shorten it, although the median blank went from 0.78 to 0.52 s. Per book, with nothing else running (`c8_S1_k3`; same pattern in `k3_S1`):
+
+| book (tokens) | 5 (144k) | 39 (76k) | 114 (100k) | 43 (180k) | 134 (71k) | 48 (105k) | 147 (120k) |
+|---|---|---|---|---|---|---|---|
+| blank TTFT (s) | 0.20-0.27 | 0.22 | 0.25 | 0.34 | 0.35-0.38 | 0.50 | **0.84-0.85** |
+
+- Not tokenization: the reuse path takes 4-9 ms for every sibling of every sample book (offline replay of the patch on all 60 prompts).
+- Step trace (`AISC_SIB_TRACE=1`, new in `lab.py`; `sibtrace2_S1_k3`; the first attempt `sibtrace_S1_k3` logged nothing because it read a field that does not exist): where each sibling resumes.
+  - Books 5, 32, 39, 43, 114: at the last 64-token boundary of the **summary's** prompt (e.g. 144384 for book 5), then 2 small steps (+64, +40-50 tokens, ~65 ms each) and the first token.
+  - Books 14, 48, 134, 147 (and 86, where it costs nothing): at the last full 1088-token block; the sibling recomputes P mod 1088 tokens (147: 941, 48: 557, 134: 304; P = end of the shared text), e.g. the last request: +1024 tokens (0.71 s), +26, then decode. Every sibling of the book, every time.
+  - The split is exactly "does the summary's question (27 tokens after the book) cross a 64-token boundary": P mod 64 >= 37 for 14, 48, 134, 147; < 37 for the others.
+- Mechanism (vLLM source): a request registers one sub-block resume point, the last hash boundary of its own prompt, for the attention groups (`FullAttentionManager._cache_partial_tail_block`: "intermediate hash boundaries inside the same cache block are intentionally skipped") and for the recurrent state. The shared-prefix junction logic of `--enable-mamba-shared-prefix-checkpoint` (first sibling stops at the junction and caches the state there) needs the attention groups to match further than the recurrent-state group; they cannot, they know only that one boundary. `shared_prefix_boundary` is 0 for all 50 siblings of the run: the option we ship does nothing on this workload; what helps half of the books is the tail checkpoint.
+- Fix under test (`aisc_patches/finehits.py`, `AISC_FINE_HITS=1`): also register the interior 64-token boundaries of the last 1088 tokens of the prompt for the attention groups (lookup keys onto existing blocks; attention KV is append-only, so the block holds exactly the KV of each such prefix). Then the first sibling sees "attention matches to floor64(P), state only to the block floor" = a junction, stops there and caches the state (upstream path), and the later siblings resume at floor64(P). Junctions that would save < 128 tokens are suppressed (a stop costs a ~60 ms step).
+- Functional test (`fine_mini`: cand8 image + working-tree plugin, books 48, 114, 147, k = 3, tracer on; this scenario builds its own question instances):
+  - book 48: first sibling resumes at 104448, junction detected at 104960 (= floor64(P)), the four later siblings resume at 104960; blanks 0.25 / 0.22 s (0.50 s before);
+  - book 147: junction at 120576, later siblings resume there; blanks 0.26 / 0.30 s (0.85 s before);
+  - book 114 (already fast): unchanged, resumes at 99968, no junction;
+  - 16 interior boundaries registered per request tail, 7 junctions below 128 tokens suppressed, 0 errors, all 15 next / blank answers score 1.00 against gold.
+- **cand9** = cand8 + `AISC_FINE_HITS=1` + `AISC_EDF_CAP=3000` (image `aisc2627:cand9`, sha256:42f6c3ec..., built with `--build-arg AISC_C9_DEFAULT=1 --build-arg AISC_EDF_CAP_DEFAULT=3000` on top of the cand8 arguments). MTP draft length stays 1. Not submitted. Validation on the image as shipped is running: start + keep-alive race, `c9_S1_k3`, `c9_S2_k1.5`, then `c9_all86_k3`, `c9_seg_k2.2`, the scenario matrix and `c9_all86_k2.2`.
+
+## 2026-12-09 (11:30-12:35): cand9 validation, part A (image as shipped)
+
+Start: ready in 162 s, 23440 MiB after ready, all patches logged (`EDF=1/cap3000 ... PMU=64 FINE_HITS=1`). Keep-alive race (5 s +- 15 ms, 640 requests): 640 ok.
+
+| | cand8 | cand9 |
+|---|---|---|
+| S1 (k = 3): errors, norm. rate | 0, 0.1083 | 0, 0.1083 |
+| S1 TTFT mean / max, worst ratio | 37 / 162 s, 4.1 x | 38 / 167 s, 4.3 x |
+| S1 TPOT mean / max, worst ratio | 37 / 169 ms, 2.3 x | 37 / 163 ms, 2.2 x |
+| S1 **last request e2e** (`en_sum_blank/147/1`) | 0.844 s | **0.279 s** |
+| S1 blank answers on a cached book, e2e median / mean (16) | 0.395 / 0.466 s | 0.280 / 0.373 s |
+| S1 peak GPU | 23087 MiB | 23096 MiB |
+| S2 (k = 1.5): errors, duration, norm. rate | 0; 1077-1142 s (4 runs); 0.0788-0.0835 | 0; 1092 s; 0.0824 |
+| S2 TTFT mean / max, worst ratio (size-aware) | 190-238 / 382-454 s, 6.2-7.0 x | 200 / 393 s, 6.5 x |
+| S2 TPOT mean / max, worst ratio | 73-88 / 193-329 ms, 2.5-2.7 x | 67 / 225 ms, 3.1 x |
+| S2 peak GPU | 23096-23353 MiB | 23111 MiB |
+
+- All 50 next / blank answers identical to cand8 in S1 and in S2 (same scenario each). Summaries differ run to run as always (gold-score mean 0.41 / 0.40, minimum 0.35 / 0.34).
+- Per book in S1, blank TTFT cand8 -> cand9: 147: 0.85 -> 0.28; 134: 0.36 -> 0.21; 48 (second blank): 0.51 -> 0.26; books that were fast stay where they were (5: 0.20-0.27, 39: 0.19-0.22, 114: 0.24-0.25). Book 86's blanks arrive while its summary decodes (0.5-0.7 s in both images).
+- With the sample's formula 60 / (554.0 + tail), 0.844 s rounds to 0.1081 and 0.279 s to 0.1082 (0.1083 needs < 0.27 s); on the faster evaluation GPU both tails are shorter. How much this can show depends on the size of the evaluation run: one 4th-decimal step is ~0.5 s of tail for a sample-sized run, ~5 s for a run ten times as long.
+- The log counter "junction #100" in these runs counts lookups, not requests: a sibling that waits behind its book's prefill is looked up at every scheduling pass and reports the upstream "attention blocks ahead of recurrent state" junction each time (as it did before the patch; it is admitted only after the book is computed).
+- What is left in a sibling's 0.28 s: ~50 ms before the engine sees it, a first step to the sibling's own tail boundary (+128 tokens, 110-160 ms), a second prefill step (+12-37 tokens, 80-100 ms), then decode steps of ~50 ms. Dropping the stop at the sibling's own tail boundary would save one step (~80 ms); not done (it changes the scheduler's chunk split for a ~10 % chance of one more rounding step).
+
+## 2026-12-09 (11:47-16:30): cand9 validation, part B (full-dataset soak, long-book segment)
+
+| | cand8 | cand9 |
+|---|---|---|
+| all 86 books, k = 3 (516 req): errors / non-200 | 0 / 0 | 0 / 0 |
+| duration, official rate | 14524 s, 0.0355 | 14508 s, 0.0356 |
+| TTFT mean / max, worst size-aware ratio, > 10 x | 147 / 1664 s, 6.5 x, 0 | 152 / 1107 s, 7.3 x, 0 (4 requests > 6 x) |
+| TPOT mean / max, worst ratio | 41 / 316 ms, 3.5 x | 44 / 240 ms, 3.3 x |
+| peak GPU (server), container host memory | 23094 MiB, 70.6 GiB flat | 23267 MiB, 70.6 GiB flat |
+| long-book segment peak GPU (server) | 23380 MiB | 23105 MiB |
+| long-book segment, k = 2.2 (90 req): errors, duration | 0, 2016 s | 0, 2045 s |
+| segment TTFT mean / max, worst size-aware ratio | 193 / 1180 s, 5.1 x | 210 / 1207 s, 5.1 x |
+| segment TPOT mean / max, worst ratio | 75 / 289 ms, 3.1 x | 63 / 211 ms, 3.5 x |
+
+- No "fine_hits: disabled", no junction filter error, no traceback in either run; deadline gate activated 20 / 8 times.
+- Next / blank answers vs cand8 in the same scenario: segment 75 / 75 identical; soak 428 / 430. The two that differ are both in book 67 (`en_sum_next/67/2`, `en_sum_blank/67/0`) and that pair has flipped between runs of one image before (c7_all86_k2.2 and c8cap_all86_k2.2 give cand9's answers, c7_all86_k3 / c8_all86_k3 / c8_all86_k2.2 the other ones). This time cand9 has the two that match the gold answers (next 0.914 -> 0.918, blank 0.975 -> 0.976).
+- Summaries: book 54 came out as the repeating-question loop (1200 tokens, gold score 0.09) in both cand9 runs. Not new: the same output is in c7_all86_k3 and c8_seg_k2.2 (c8_all86_k3 got the normal 0.36 one). Across all 1596 summaries recorded so far the books with a loop variant are 48 (0.23-0.32 vs 0.36), 54 (0.09 vs 0.36), 56 (always 0.07), 63 (once), 79 (0.19-0.26). This is the open accuracy question (the 60 % per-request floor is measured against the organizers' output, which we do not have for these books), unchanged by cand9.
+- The junction lines in these logs with "resume 0" are lookups of requests waiting behind their book's prefill (attention blocks of the running sibling already match, recurrent state does not yet); upstream behaviour, they are admitted after the book is computed. Cache-hit rates at request 298: local 77.4 % / host 21.1 % (cand8 75.6 % / 25.9 %).
+
+## 2026-12-09 (16:35-22:35): cand9 validation, part C (scenario matrix, sustained overload)
+
+| scenario (k = 3) | cand8 | cand9 |
+|---|---|---|
+| S4 interleave: errors, norm. rate, TTFT max, worst size-aware ratio | 0, 0.1082, 1043 s, 5.8 x | 0, 0.1083, 1027 s, 5.6 x |
+| S4 TPOT worst ratio; last request e2e | 3.2 x; 0.928 s | 3.0 x; 0.376 s |
+| shuffled order: errors, TTFT max, worst ratio, TPOT worst | 0, 1033 s, 5.2 x, 3.7 x | 0, 995 s, 4.9 x, 3.3 x |
+| S5 long books: errors, duration, TTFT mean / max, worst ratio | 0, 1913 s, 290 / 951 s, 4.7 x | 0, 1816 s, 262 / 701 s, 4.4 x |
+| S6 burst 12: errors, TTFT max, worst ratio; last request e2e | 0, 298 s, 4.2 x; 0.838 s | 0, 293 s, 4.1 x; 0.284 s |
+| S7 15 short books at 2 x rate: errors, norm. rate, worst TTFT / TPOT ratio | 0, 0.2182, 2.3 x / 2.7 x | 0, 0.2196, 2.0 x / 2.5 x |
+| peak GPU (server) over the five | 23091-23362 MiB | 22990-23108 MiB |
+
+- Next / blank answers vs cand8, same scenario: 50/50, 49/50, 50/50, 49/50, 75/75. The two differences are both `en_sum_blank/14/1` (the known near-tie question). No plugin error line in any run.
+- S5 is the one scenario where the deadline cap is visible at k = 3 (four books over 200k): 5 % shorter run, TTFT max 951 -> 701 s.
+
+**Sustained overload, 86 books at k = 2.2** (`c9_all86_k2.2`; cap 3000 as shipped):
+
+| | cand8 (no cap) | cand8 + cap 2700 | cand9 (cap 3000) |
+|---|---|---|---|
+| errors | 6 | 0 | **0** |
+| duration, official rate | 11629 s, 0.0439 | 11585 s, 0.0445 | 12272 s, 0.0420 |
+| TTFT mean / max | 695 / 3064 s | 791 / 2775 s | 1090 / 3403 s |
+| longest request end to end | 3601 s (timeout) | 2802 s | 3450 s |
+| requests > 10 x (size-aware), max | 131, 14.6 x | 208, 23.9 x | 247, 28.3 x |
+| TPOT mean / max, worst ratio | 77 / 338 ms, 4.0 x | 75 / 357 ms, 4.0 x | 79 / 311 ms, 4.1 x |
+| peak GPU (server), container host memory | 23396 MiB | 23297 MiB | 23378 MiB, 70.8 GiB |
+| GPU clock mean (1 / min samples) | 857 MHz | not logged | 833 MHz |
+
+- No timeout, no non-200, no plugin error; 429 / 430 next / blank answers identical to the cap-2700 run (the other one is `en_sum_blank/69/1`).
+- The margin is thinner than planned: the longest first-token wait is 3403 s (planned ~3075 s), the longest request ends 150 s before the client's 3600 s limit. With 2700 the overshoot was 75 s, here 403 s.
+- This run was also 5.9 % longer than the cap-2700 run (12272 vs 11585 s). The logged GPU clock was 2.8 % lower than in the uncapped cand8 run; the rest is unexplained. The measured prefill speed samples of the deadline patch are the same in the three runs (median 0.27-0.29 s/unit). In the other back-to-back comparisons cand9 is not slower (S2 1092 s inside cand8's 1077-1142 s, segment +1.4 %, S5 -5 %, S7 -0.6 %), so there is no consistent sign; one run cannot separate order effects from machine drift.
+- At this load both capped runs break the 10 x limit for 200+ requests, so no cap value makes the regime valid; the cap only decides whether the failures are limit violations or client timeouts. Kept at 3000 for this image; 2700 leaves more room and is the value to prefer if the cap is touched again.
+
+**Verdict**: cand9 passed everything cand8 passed (10 runs on the image as shipped, 0 errors, no plugin failure, memory in cand8's range, answers identical except questions that flip between runs of one image), with the last-request tail at 0.28-0.38 s instead of 0.84-0.93 s.
+
+**Submitted v0.9.0 = cand9** (image sha256:42f6c3ec…, push digest sha256:ceea4ac7…) on 2026-12-10 00:02 KST, on the user's instruction of 12-09 evening ("review, and if there are no errors submit after midnight"; push the repository with it).
