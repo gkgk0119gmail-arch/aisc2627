@@ -16,6 +16,11 @@ only used if the old encoding has a token starting exactly at c. Tested exact on
 random cuts (scratchpad tok/prefix_tok.py). AISC_TOK_VERIFY=1 also tokenizes in full and logs any difference
 (the full result is used in that mode).
 
+The reference encoding of a book is its first fully tokenized prompt; prompts tokenized by reuse do not replace
+it (no offset list has to be built for them), unless more than 64k characters would have to be tokenized after
+the cut: then the prompt is tokenized in full and becomes the reference. Reuse costs ~2 ms for a 120k-token prompt
+(full: 260-540 ms).
+
 Falls back to the stock path for: short prompts, offset requests, truncation that would apply, tokenizers that add
 special tokens, and any error.
 """
@@ -36,6 +41,8 @@ def enable():
     MIN_CHARS = int(os.environ.get("AISC_TOK_MIN_CHARS", "20000"))
     MARGIN = 256
     WINDOW = 200000                      # how far back from the divergence point to look for a cut
+    CHUNK = 65536
+    MAX_TAIL = 65536                     # longest prompt tail (characters) tokenized by reuse
     VERIFY = os.environ.get("AISC_TOK_VERIFY") == "1"
     SAFE = re.compile(r"\n(?= ?\S)")
     cache = collections.OrderedDict()    # key -> (text, ids, starts)  (most recent last)
@@ -43,10 +50,16 @@ def enable():
     st = {"broken": False, "ok_special": None, "hits": 0, "miss": 0, "saved": 0.0}
 
     def common_prefix_len(a, b):
-        lo, hi = 0, min(len(a), len(b))
+        n = min(len(a), len(b))
+        lo = 0
+        while lo < n and a[lo:lo + CHUNK] == b[lo:lo + CHUNK]:    # whole chunks first (cheap), then bisect one chunk
+            lo += CHUNK
+        if lo >= n:
+            return n
+        base, hi = lo, min(lo + CHUNK, n)
         while lo < hi:
             m = (lo + hi + 1) // 2
-            if a[:m] == b[:m]:
+            if a[base:m] == b[base:m]:
                 lo = m
             else:
                 hi = m - 1
@@ -64,8 +77,11 @@ def enable():
                 cache.popitem(last=False)
 
     def reuse(tok, text):
+        key = text[:4096]
         with lock:
-            e = cache.get(text[:4096])
+            e = cache.get(key)
+            if e is not None:
+                cache.move_to_end(key)
         if e is None:
             return None
         ctext, cids, cstarts = e
@@ -77,8 +93,11 @@ def enable():
             c = m.end()
             k = bisect.bisect_left(cstarts, c)
             if k < len(cstarts) and cstarts[k] == c:
-                sids, sstarts = encode(tok, text[c:])
-                return cids[:k] + sids, cstarts[:k] + [s + c for s in sstarts]
+                if len(text) - c > MAX_TAIL:     # diverges early from the reference: tokenize in full, new reference
+                    return None
+                ids = cids[:k]                   # the cached entry itself is never modified
+                ids.extend(tok(text[c:], add_special_tokens=False)["input_ids"])
+                return ids
         return None
 
     def _tokenize_prompt(self, prompt, params):
@@ -98,11 +117,12 @@ def enable():
                 return orig(self, prompt, params)
             t0 = time.perf_counter()
             got = reuse(tok, text)
+            starts = None
             if got is None:
                 ids, starts = encode(tok, text)
                 st["miss"] += 1
             else:
-                ids, starts = got
+                ids = got
                 st["hits"] += 1
             t1 = time.perf_counter()
             max_len = kw.get("max_length")
@@ -118,7 +138,8 @@ def enable():
                     st["saved"] += (t2 - t1) - (t1 - t0)
                     _log("tok_reuse verify ok: %d tokens, reuse %.1f ms vs full %.1f ms", len(ids), (t1 - t0) * 1e3,
                          (t2 - t1) * 1e3)
-            remember(text, ids, starts)
+            if starts is not None:           # a reused prompt keeps the book's entry (its first full encoding)
+                remember(text, ids, starts)
             if st["hits"] + st["miss"] in (1, 2, 10, 100, 1000):
                 _log("tok_reuse: %d reused, %d full (last %.1f ms, %d tokens)", st["hits"], st["miss"], (t1 - t0) * 1e3,
                      len(ids))

@@ -218,6 +218,13 @@ def register():
         finehits.enable(_log)
         _log("patch enabled: AISC_FINE_HITS (span %s, min junction gain %s)", os.environ.get("AISC_FINE_SPAN", "1088"),
              os.environ.get("AISC_FINE_MIN_GAIN", "128"))
+    if os.environ.get("AISC_PRE_CKPT") == "1":  # scheduling only: one more reusable state checkpoint, one block below the last
+        from . import preckpt
+        preckpt.enable(_log)
+        _log("patch enabled: AISC_PRE_CKPT (extra recurrent-state checkpoint one block below the last block boundary)")
+    if os.environ.get("AISC_DETOK_SUFFIX") == "1":  # exact: prime the streaming detokenizer with the prompt tail only
+        from . import detokprime
+        detokprime.enable(_log)
     if os.environ.get("AISC_TOK_REUSE") == "1":
         from . import tokreuse
         tokreuse.enable()

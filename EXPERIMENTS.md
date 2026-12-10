@@ -952,3 +952,257 @@ Start: ready in 162 s, 23440 MiB after ready, all patches logged (`EDF=1/cap3000
 **Verdict**: cand9 passed everything cand8 passed (10 runs on the image as shipped, 0 errors, no plugin failure, memory in cand8's range, answers identical except questions that flip between runs of one image), with the last-request tail at 0.28-0.38 s instead of 0.84-0.93 s.
 
 **Submitted v0.9.0 = cand9** (image sha256:42f6c3ec…, push digest sha256:ceea4ac7…) on 2026-12-10 00:02 KST, on the user's instruction of 12-09 evening ("review, and if there are no errors submit after midnight"; push the repository with it).
+
+## 2026-12-09 22:40 - 12-10 01:27: after cand9, part D (one-step sibling, load sweep, MTP draft length)
+
+All on the cand9 image; `sib1_*` mount the development package with `AISC_SIB_ONESTEP=1` (scratchpad `dev/sibstep.py`, not in the repository), `c9k3_*` add `--speculative-config {"method":"mtp","num_speculative_tokens":3}`.
+
+**One-step sibling** (drop the tail-checkpoint stop when a cached sibling's remaining chunk would reach the prompt end, so its prefill takes one engine step instead of two):
+
+| run | result |
+|---|---|
+| `sib1_mini` (books 48, 114, 147, k = 3) | 0 errors, 15 / 15 next / blank answers identical to the cand9 mini run; stops dropped as intended (`+153 tokens in one step`); `en_sum_blank/147` end to end 274 / 291 ms vs 288 / 318 ms |
+| `sib1_S1_k3` | 0 errors, 0.1083, last request 0.276 s (cand9 0.28 s), TTFT max 4.2 x, 50 / 50 next / blank answers identical |
+
+- Expected 80-100 ms, measured 5-30 ms: with async scheduling the second step was already overlapping the first one's return. Of a cached sibling's ~280 ms, ~48 ms is the wait for the first schedule, ~130 ms the first step (attention over the 120k context for ~150 new tokens), the rest is outside GPU steps. Not adopted on this evidence; the sample's last request would need < 0.27 s to move the 4th decimal.
+- Hashing the prompt for the prefix cache is not the hidden cost: 5.5 ms for 120k tokens (sha256, 1886 hashes at unit 64).
+
+**Load sweep on the sample (cand9 as shipped)**:
+
+| k | duration vs last arrival | normalized req/s | TTFT max (size-aware) | last request |
+|---|---|---|---|---|
+| 3.0 | 1662 / 1662 s | 0.1083 | 4.3 x | 0.28 s |
+| 2.5 | 1385 / 1385 s | 0.1083 | 5.2 x | 0.284 s |
+| 2.0 | 1116 / 1108 s | 0.1075 | 5.8 x | 0.653 s |
+| 1.5 (S2) | 1085-1092 / 831 s | 0.0826-0.0830 | 6.5-6.6 x | 218-223 s |
+
+- The local card keeps up down to k = 2.5 and is at the edge at k = 2.0 (the run ends 8 s after the last arrival). If the evaluation card is >= 2.5 x the local one the score is the 0.1083 ceiling; around 2 x the third decimal depends on throughput.
+
+**MTP draft length 3 vs 1 at S2 (k = 1.5), cand9**:
+
+| run | duration | TTFT max | summary tokens out | next / blank answers vs K = 1 |
+|---|---|---|---|---|
+| `c9k1_S2_c`, `c9k1_S2_d` (K = 1) | 1089, 1085 s | 392, 388 s | 9174, 9222 | (base) |
+| `c9k3_S2_c`, `c9k3_S2_d` (K = 3) | 1044, 1069 s | **941, 966 s** | 8643, 8808 | 50 / 50 identical |
+
+- K = 3 ends 2-4 % earlier, but in both K = 3 runs `en_sum_blank/14/1` (208571 tokens, the last sibling of the 208k book) is served last of all 60 requests: its five book-mates finish within 2 s of the summary's first token (as with K = 1), it does not, and it completes 0.8 s after the last other request of the run (so it is not a cold re-prefill at the end; it is held back for as long as anything else is running). The K = 3 runs on cand8 (`k3_S1`, `k3_S2_a`, `k3_S2_b`) do not show this, so it is an interaction of the interior prefix-match boundaries (cand9) with K = 3; with K = 1 (as shipped) it does not occur in any validation run. Traced in part F below.
+- Summaries differ between K = 1 and K = 3 (different verification batches -> near-tie flips, then divergence): mean summary score 0.398 / 0.399 vs 0.390 / 0.396, minimum 0.338 vs 0.323 / 0.339.
+
+## 2026-12-10 01:28 - 01:55: part E (where a cached sibling's 0.26 s goes) and part F (the K = 3 straggler)
+
+**Part E** - cand9 image + development package with wall-clock stamps in both processes (`AISC_TAIL_TRACE`, scratchpad `dev/pkg/aisc_patches/tailtrace.py`), requests sent one at a time (summary, then the five siblings, twice), books 147 and 48; `results/tailprof_{base,onestep}/timeline.txt`. `en_sum_blank/147/1`, first pass (the same request that ends the sample), ms after the client sends:
+
+| stage | at | cost |
+|---|---|---|
+| HTTP body received and parsed, handler starts | +9 | 9 |
+| prompt rendered (tokenized with prefix reuse) | +26 | 17 |
+| input processing, hand-over to the engine process | +38 | 12 |
+| engine: request pre-processing (block hashes etc.) | +52 | 13 |
+| engine: first step scheduled | +54 | 2 |
+| engine: prefill of the 154 new tokens in two steps (128 to the tail checkpoint, 26 to the end), first token | +198 | 144 |
+| API server: `OutputProcessor.process_outputs` for the first token | +256 | **57** |
+| client sees the first token / end | +257 / +258 | 1 |
+
+- The 57 ms is the streaming detokenizer. vLLM builds each request's `tokenizers.decoders.DecodeStream` with all prompt ids ("native prefill"); on its first step the stream decodes the whole prefill twice (prefix, then prefix + token) and only then drops it. 51-60 ms for every request of these 105-120k-token books (first pass and repeat alike), < 1 ms for later tokens; proportional to prompt length (~100 ms at 208k).
+- The repeat pass (identical prompt, resume at the tail checkpoint, 26 new tokens) takes 155-185 ms end to end: 52 ms before the engine starts, ~56 ms of engine steps, ~60 ms detokenizer.
+- One-step variant: first token leaves the engine at +186 instead of +199 (same conclusion as part D).
+
+**AISC_DETOK_SUFFIX** (written, scratchpad `dev/pkg/aisc_patches/detokprime.py`): prime the stream with the shortest suffix of >= 16 prompt tokens that decodes without a replacement character (up to 64; otherwise upstream priming). With a byte-level decoder the emitted text only depends on the prefill through decode(prefill + new) minus decode(prefill), and a suffix that is valid UTF-8 on its own leaves both that difference and the stream state after the first emission unchanged. Offline check in the image (tokenizers 0.23.3, the model's tokenizer; 400 prompts cut at random points of a 120k-token mix incl. Korean / Chinese / emoji / chat-template tokens, 60 real output tokens or 40 random ids each, both `skip_special_tokens` values): 800 cases, 0 different step outputs, 2 without a clean suffix; first step 15.3 ms -> 0.04 ms on average. Live measurement: part G.
+
+**Part F** - `k3_stuck` (cand9 + K = 3, books 5, 14, 32, 39 at k = 1.5, `AISC_STUCK_TRACE`): reproduced, `en_sum_blank/14/1` 343 s vs 188-204 s for its book-mates. Sequence:
+
+1. When the 208k summary reaches its first token, its five siblings are admitted in one wave. With K = 3 each admitted sibling takes 13 free KV blocks (free: 46 -> 33 -> 20 -> 7) and the fifth allocation fails (128 new tokens, 7 blocks free). With K = 1 all five fit.
+2. The request is not retried while the wave drains; the next cold book is admitted and evicts book 14 from the GPU cache.
+3. From then on its only hit is the host copy (208384 tokens = 192 blocks to load back at once). That load is admitted only when it fits in the free blocks beside the running requests' reservations - in practice when nothing else is running (free 183 with one request running: refused; admitted at 0 running). Then 187 tokens are computed and it answers.
+
+- So the interior-boundary patch is not what blocks the request. Why the cand8 K = 3 runs escaped is not traced (guess: there the siblings resume at the block floor and are not all admitted in the same step). The trigger is K = 3's per-request block reservation in a full pool, and the long wait is upstream's rule for whole-book loads from the host cache. The same sequence is possible with K = 1 whenever a sibling's allocation fails in the wave, but it did not happen in any cand9 validation run (86 books at k = 3 and k = 2.2 included).
+- K = 3 therefore costs cache capacity exactly where it is short (big books), and its gain is 2-4 % of duration in the overloaded scenario only. Not pursued unless the leaderboard shows the evaluation is throughput-bound.
+- (The first guess, `_reserve_prefill_lookahead`, is not involved: prefill lookahead is 1 for this drafter at K = 3.)
+
+## 2026-12-10 01:50 - 02:36: part G (short detokenizer prefill live), faster prefix reuse, cand10 built
+
+**`tailprof_detok`** (cand9 image + development package, `AISC_DETOK_SUFFIX=1`, same one-at-a-time client as part E), `en_sum_blank/147/1`, first pass:
+
+| | cand9 | + AISC_DETOK_SUFFIX |
+|---|---|---|
+| first token leaves the engine | +199 ms | +197 ms |
+| `process_outputs` for it | 57 ms | < 1 ms |
+| client sees the first token | +257 ms | **+198 ms** |
+| request ends | +258 ms | +255 ms |
+
+- Time to first token drops by the full 57-60 ms on every request (repeat pass: 143-202 ms -> 94-118 ms). The end of this request barely moves on the local card: its 4 answer tokens need two more decode steps (+224, +253), which used to hide behind the detokenizer. On a faster GPU those steps shrink and the 57 ms would have been exposed.
+- 5 of the 10 summaries of `dtk_S1_k3` are byte-identical to `c9_S1_k3` (670-1028 tokens each; the others diverge mid-text as between any two runs), all 50 next / blank answers identical.
+
+**Prefix-reusing tokenization, cheaper** (`tokreuse.py`): the common prefix of the new prompt and the book's reference is found by comparing 64k-character chunks and bisecting only the chunk that differs (3.3 ms -> ~0.2 ms); a reused prompt no longer replaces the book's reference entry, so no offset list is built for it and its id list is copied once (2.4 ms -> ~0.6 ms). Offline in the image: the 60 sample prompts in four arrival orders, twice, plus five edited variants = 485 calls, 0 differences from full tokenization; reuse median 1.9-2.4 ms. In the server: 13.5-16 ms -> 3.0 ms (144k), 25.7 -> 6.0 ms (208k).
+
+**`dtk_S1_k3`** (cand9 image + both changes from the development package): 0 errors, 0.1083, TTFT max 4.0 x, last request **0.253 s** (cand9 0.28 s, one-step variant 0.276 s), server peak 23086 MiB.
+
+- Robustness, found in review after the first build: with a fixed reference, a prompt that diverges early from it would have its long tail re-tokenized on every request. Now, if more than 64k characters would be tokenized after the cut, the prompt is tokenized in full and becomes the reference (the old behaviour for that case). Offline test extended: early divergence 205 ms once, then 3-5 ms, 0 differences.
+
+**cand10 built** (local only, rebuilt 02:35 with the fallback): `aisc2627:cand10` = sha256:30119df9150b..., cand9 + `AISC_DETOK_SUFFIX=1` + the cheaper prefix reuse + deadline cap 2700 s instead of 3000 (the value part C said to prefer). Package and entrypoint in the image are byte-identical to the working tree (13 files). Validation (`val_c10.sh`: start check, keep-alive race, S1, S2, S4, shuffle, S5, S6, S7, segment, 86-book soak, sustained overload) started 02:36.
+
+## 2026-12-10 03:00: late siblings (re-reading the 86-book runs after part F)
+
+Part F's sequence is not K = 3 only. A sibling that cannot start from the GPU cache (its book's recurrent-state checkpoint was evicted, or it arrives after the book left the GPU) is an ordinary "cold" request for the queue order although the host copy makes it a ~0.3 s job (192 blocks loaded in 0.2 s in part F). It then waits behind the cold books ahead of it, and a whole-book load is admitted only when the blocks fit beside the running prefill's reservation.
+
+Siblings whose first token comes > 60 s after their own summary's first token ("late"):
+
+| run | late siblings | examples |
+|---|---|---|
+| `c9_all86_k3` | 12 of 430 | book 40 (248k): all five, 1080-1107 s (summary 476 s) = 4.0 x; book 139 (247k): one, 670 s; books 32, 55, 62 (74-90k): 207-317 s = 4.7-7.3 x |
+| `c8_all86_k3` | 21 | book 40: 1637-1664 s = 6.0 x; books 32, 55, 62, 65 |
+| `c9_seg_k2.2` | 2 of 75 | |
+| `c9_all86_k2.2` | 32 of 430 (14 of them > 10 x) | (total > 10 x: 40 summaries + 207 siblings) |
+
+- In the keeping-up 86-book run the two worst first-token ratios of the whole run (7.3 x, 7.0 x) are late siblings; without them the maximum is 6.3 x (a summary). Under sustained overload they are a small part of the violations (14 of 247): there the queue itself is the problem.
+- Possible remedy (not built): order requests whose book was prefilled recently but is no longer on the GPU right after the locally cached ones ("host-warm first"), so the host load is tried as soon as blocks are free. Worth ~1 x of margin at k = 3 on the full dataset; needs a GPU test on the segment and the soak. Deferred until the leaderboard shows which regime matters.
+
+## 2026-12-10 02:36 - 06:35: cand10 validation, scenario matrix (image as built, sha256:30119df9...)
+
+Start check: ready in 156 s, 23424 MiB after ready, all patches reported enabled in both processes (`DETOK_SUFFIX=1`, `EDF=1/cap2700`); keep-alive race 0 / 640.
+
+| scenario | cand10 | cand9 | next / blank answers vs cand9 |
+|---|---|---|---|
+| S1, k = 3 | 0 err, 0.1083, TTFT max 3.7 x, TPOT 1.9 x, last request **0.259 s** | 0.1083, 4.3 x, 2.2 x, 0.28 s | 50 / 50 |
+| S2, k = 1.5 | 0 err, 1018 s (0.0884), TTFT max 6.2 x, TPOT 3.5 x | 1085-1092 s (0.0824-0.0830), 6.5 x, 3.1 x | 50 / 50 |
+| S4 interleave, k = 3 | 0 err, 0.1083, 5.1 x, last 0.352 s | 5.6 x, 0.376 s | 50 / 50 |
+| shuffle, k = 3 | 0 err, 0.1083, 4.6 x | 4.9 x | 50 / 50 |
+| S5 big books first, k = 3 | 0 err, 1708 s (0.1054), TTFT max 469 s = 3.1 x | 1816 s (0.0991), 701 s = 4.4 x | 50 / 50 |
+| S6 burst 12, k = 3 | 0 err, 0.1083, 3.2 x, last 0.259 s | 4.1 x, 0.284 s | 50 / 50 |
+| S7 rate 0.2, 15 short books | 0 err, 0.2220, 2.0 x, TPOT 2.3 x | 0.2196, 2.0 x, 2.5 x | 74 / 75 (`en_sum_blank/106/1`) |
+| segment (15 long books), k = 2.2 | 0 err, 1924 s (0.1029), TTFT max 578 s, 6.7 x (11 requests > 6 x) | 2045 s (0.0968), 1207 s, 5.1 x | 75 / 75 |
+
+- No non-200, no `disabled after` / `Traceback` / `no clean suffix` in any server log; server peak 23091-23320 MiB (cand9 22990-23360).
+- `en_sum_blank/106/1` is a three-way near tie that already differed between scenarios of one image: "Charles" in every 86-book run (cand7-9), "the Milans" in every earlier S7 run, "Milans" (score 1.0) here. Different token count (5 vs 6), so it is the model's choice under different batch timing, not a detokenizer effect.
+- **The 6 % shorter overloaded runs are not the patches.** The deadline patch's first prefill-speed sample is the same cold 144k-token prefill in every sample run: 0.199-0.213 s/unit in all cand8 / cand9 runs (0.228 once, `c9_S6_k3` at 18:09), 0.192 (`dtk_S1_k3`, 02:01) and 0.187 (`c10_S1_k3`, 02:43) after the card had been nearly idle for 10-40 min, 0.194 at 03:14, back to 0.205 at 05:09 (`c10_S6_k3`) after hours of load. The likeliest reading is that the card is 5-9 % faster when it starts cool (not verified with a clock log); durations of overloaded runs are comparable only at the same thermal state. Method change: log temperature and clock for every run, not only the soaks.
+- Segment: a different order, not a regression. In the cand9 run the 234k book was overtaken until 1207 s; here it was served in arrival order after 271 s (the gate switched on 4 times instead of 8, so probably fewer than three cold books were waiting at that moment) and three mid-size books waited longer instead (376-578 s, 6.2-6.7 x). At k = 2.2 this scenario sits on the gate's edge; both outcomes are inside the limit. The cap is not the decider (the big book's deadline is 2435 vs 2735 s after arrival, far beyond either wait).
+
+## 2026-12-10 06:39 - 10:45: cand10 soak 1 (`c10_all86_k3`), leaderboard opens
+
+`c10_all86_k3` (86 books, 516 requests, k=3, image as built): 0 errors, no non-200, no patch failure, server peak 23250 MiB, accuracy 0.8419 (cand9 0.843), longest request 1017 s (cand9 1109 s), TPOT max 206 ms.
+
+| run | TTFT ratio max | > 8 x | > 6 x | > 5 x | worst requests |
+|---|---|---|---|---|---|
+| `c10_all86_k3` | 8.0 | 1 | 3 | 9 | `next/55/0` 425 s (8.0 x), `next/55/1` 374 s (7.1 x), `next/32/2` 240 s (6.1 x) |
+| `c9_all86_k3` | 7.3 | 0 | 4 | 8 | `blank/62/1` 317 s (7.3 x), `next/32/2` 275 s (7.0 x), `sum/64/0` 401 s (6.3 x) |
+
+Same kind of worst case in both (books of 74-103k tokens that arrive while the two 247k books hold the queue), a different book ends up last in each run. Ratios use the fitted solo estimate (0.283 k + 0.00334 k^2 s), so the margin to the 10 x limit is about 20 % for cand10 and 27 % for cand9 on this scenario. Not an improvement of cand10 on this axis; it is the same policy with a different service order.
+
+Leaderboard: opened 10:00 KST with an empty file (`rank,team` only); first row appeared at 11:16 KST (one team, not ours). The file holds only rank and team name, at most 10 rows. Organizers' answer (Q&A, 12-07): "개별 성능 평가 및 리더보드 반영은 12월 10일 10:00부터 가능" - whether tags pushed before that time are evaluated is not stated; no feedback in our repo as of 11:20.
+
+## 2026-12-10 10:45 - 13:55: cand10 soak 2 (`c10_all86_k2.2`), answer variation across runs
+
+`c10_all86_k2.2` (86 books, 516 requests, k=2.2 = sustained overload, a survival test): 0 errors, no non-200, no patch failure, server peak 23118 MiB, accuracy 0.8410.
+
+| run | duration | longest request | requests > 3000 s | TTFT ratio > 10 x | max ratio |
+|---|---|---|---|---|---|
+| `c10_all86_k2.2` (cap 2700) | 11102 s | 2645 s | 0 | 81 | 14.9 |
+| `c9_all86_k2.2` (cap 3000) | 12272 s | 3450 s | 21 | 247 | 28.3 |
+
+The lower cap does what it was meant to do: the longest request stays 955 s under the client timeout instead of 150 s. Part of the 10 % shorter duration may be thermal (see the earlier note on prefill speed samples); the clock log of this run shows 870-1035 MHz at 69 C under the 280 W limit, so absolute durations of overloaded runs on this machine are not comparable to better than several percent. Requests over 10 x are expected in this scenario for every candidate; it is offered load beyond capacity.
+
+Answers. Next/blank outputs of the cand10 soaks differ from `c9_all86_k3` in 2 of 430 (k=3) and 4 of 430 (k=2.2) requests. Checked whether that is new:
+
+- `input_tokens` is identical for all 516 requests in every pair of the nine 86-book runs (cand7 to cand10), so the tokenizer reuse change did not alter any prompt.
+- The differing answers are different model choices, not decoding artifacts ("Weald" / "the Weald", "Liverpool" / "Ronald Harvey", option D / option C).
+- Pairwise next/blank differences between earlier runs: c7 k3 vs c7 k2.2 8, c8 k3 vs c8 k2.2 6, c8 vs c9 2-8, c7 vs c9 6-8, c9 k3 vs c9 k2.2 0. The same requests recur (`blank/67/0`, `blank/69/1`, `blank/124/0`, `next/136/0`, `next/102/0`, `next/25/1`, and all siblings of book 40 or 54 together when the book-level cache path differs).
+
+So cand10 is inside the run-to-run variation every candidate has had; the 0 of 430 between the two cand9 runs was the low end of it. Per-kind means are unchanged (summary 0.349-0.352, next 0.914-0.918, blank 0.973-0.977). The open risk is the same as before and not specific to cand10: a near-tie request that flips from a right to a wrong option scores far below 60 % of the reference for that request (`next/136/0`: 1.00 -> 0.11), and whether the organizers' per-request floor tolerates that is unknown.
+
+Decision: cand10 passes the same checks cand9 passed; submit as v0.10.0 in the 2026-12-11 slot.
+
+## 2026-12-10 13:57 - 14:46: part H / I, why siblings of some books are late; `AISC_PRE_CKPT`; cand11 built
+
+Question: in `c10_all86_k3` the worst TTFT ratio (8.0 x) belongs to siblings of book 55, served long after the summary of the same book had finished its prefill. Same picture for book 40 in the cand8 / cand9 soaks ("late siblings").
+
+Correction of an earlier reading: the bench does not send requests at a fixed interval, so the timelines I first reconstructed from `seq * interval` were wrong. What follows is from the scheduler trace (`AISC_STUCK_TRACE`) of a reproduction with books 52, 54, 55, 56, 57, 62 at k=3 (`late_52_62_k3`).
+
+Trace of book 55 (summary prompt 90309 tokens):
+
+| request | first lookup (state hit, junction) | what happened |
+|---|---|---|
+| summary | (0, 0) | cold prefill, chunk ends ..., 87040, 89216, 90304, 90309 |
+| sibling 1 (90511) | (0, 90240) | admitted from token 0, recomputed 90240 tokens in 63 s |
+| sibling 2 (90527) | (0, 90240), 58 s later (89216, 90240), then (90240, 0) | waited for sibling 1 |
+| siblings 3-5 | (90240 / 90304, 0) | waited for sibling 1 |
+
+Books 52, 54, 56, 57, 62 in the same run: the first sibling hits at the last block boundary of the summary prompt (200896, 233920, 203456, 102272, 78912) and all siblings finish within 2 s of the summary's prefill.
+
+Cause (read in `MambaManager` and `Scheduler._mamba_block_aligned_split`, vLLM 0.34): for the recurrent layers the engine keeps a reusable state at two positions of a cold prompt, the last cache-block boundary F = floor(L / 1088) * 1088 and the last 64-token boundary; the state at every other chunk end is transient ("the transient state overwrites this slot"). A sibling can only use a state at a position inside the shared text (<= P). Book 55: L = 90309, F = 90304, P is between 90240 and 90303, so F is 1 to 64 tokens past the shared text and nothing is reusable. The attention layers match to 90240, the recurrent layers match nothing, and upstream's junction path then computes the sibling from 0 up to the junction.
+
+Which books: the summary question is 24-43 tokens here, so a book is affected when L mod 1088 is smaller than that: books 55 (5), 69 (9), 40 (11), 65 (23) of the 86. Book 40 is the 248k book whose siblings were 1080-1107 s late in `c9_all86_k3`; a second prefill of that book is about 4 minutes of GPU here. If a `next` question (about 250 tokens) is the first request of a book, the share of affected books would be about 250 / 1088 = 23 % (estimate from the lengths, not measured). Not every late sibling in the soaks is this: books 32, 57, 62 have a normal block position and are late for queueing reasons.
+
+Fix tried, `AISC_PRE_CKPT=1` (`preckpt.py`): upstream keeps the state at one more position per request, `request.shared_prefix_boundary` (normally set for a sibling whose attention match is deeper than its state match; 0 for a cold request). The patch sets it for a cold prompt of 4096 tokens or more to B = F - 1088. The scheduler ends a chunk there and the state is kept. A sibling whose shared text ends anywhere in the last 1088 tokens before F resumes at B and registers the exact junction for the others.
+
+Test, books 55, 65, 69 at k=3, control and patched, same image and dev package (`ckpt_ctl`, `ckpt_pre`):
+
+| | control | patched |
+|---|---|---|
+| first sibling lookup, book 55 / 65 / 69 | (0, 90240) / (0, 69568) / (0, 81600) | (89216, 90240) / (68544, 0) / (83776, 84800) |
+| sibling TTFT, first three of each book | 11-87 s | 0.2-38 s (38 s and 19 s are the wait for the summary's own prefill) |
+| summary e2e, book 55 / 65 / 69 | 110 / 151 / 127 s | 67 / 52 / 72 s |
+| TPOT max | 139 ms | 37 ms |
+| last request e2e | 0.444 s | 0.205 s |
+| next / blank answers | | 14 of 15 identical; `blank/69/0` "Rangoon" -> "the Rangoon" (same kind of near tie as "Weald" / "the Weald") |
+
+0 errors in both. Cost of the patch for a book that does not need it: at most one extra chunk boundary in the cold prefill and one more kept state block.
+
+**cand11** = cand10 + `AISC_PRE_CKPT=1` (image `aisc2627:cand11`, sha256:575f12e4..., built with `--build-arg AISC_C11_DEFAULT=1` on top of the cand10 arguments; environment differs from cand10 only by `AISC_PRE_CKPT=1`; package and entrypoint in the image identical to the working tree). Not pushed. Validation on the image as built started 14:47 (start check, keep-alive race, scenario matrix, segment, both 86-book soaks).
+
+## 2026-12-10 14:47 - 18:47: cand11 validation, scenario matrix
+
+Image as built (`aisc2627:cand11`): ready in 162 s, 23474 MiB after ready, all patches logged (`... DETOK_SUFFIX=1 PRE_CKPT=1`). All runs: 0 errors, no non-200, no patch failure, server peak 23092-23114 MiB.
+
+| scenario | cand10 | cand11 |
+|---|---|---|
+| S1 k=3 | 0.1083, TTFT 3.7 x, TPOT 1.9 x, last 0.259 s | 0.1083, TTFT 3.8 x, TPOT 2.4 x, last 0.256 s |
+| S2 k=1.5 | 1018 s, TTFT 6.2 x, TPOT 3.5 x | 997 s, TTFT 6.0 x, TPOT 3.1 x |
+| S4 interleave | 0.1083, TTFT 5.1 x, last 0.352 s | 0.1083, TTFT 4.9 x, last 0.352 s |
+| shuffle | 0.1083, TTFT mean / max 151 / 937 s (4.6 x) | 0.1083, TTFT mean / max 84 / 711 s (5.6 x) |
+| S5 | 1708 s, TTFT 3.1 x | 1710 s, TTFT 3.1 x |
+| S6 burst | 0.1083, TTFT 3.2 x, last 0.259 s | 0.1083, TTFT 3.3 x, last 0.256 s |
+| S7 rate 0.2 | 1216 s (0.2220), TTFT 2.0 x, last 1.33 s | 1225 s (0.2205), TTFT 1.2 x, last 2.95 s |
+| segment k=2.2 | 1924 s, TTFT mean / max 196 / 578 s (6.7 x) | 1791 s, TTFT mean / max 157 / 430 s (6.5 x) |
+
+Next / blank answers cand11 vs cand10, same scenario: 449 of 450 identical (`blank/14/1` in S6, score 0.75 -> 0.60). Summary means within the usual spread.
+
+Reading: where the first request of a book is not the summary (shuffle) or the load is above capacity (S2, segment), cand11 does less prefill work: mean TTFT 44 % lower in shuffle, runs 2-7 % shorter in S2 and segment (single runs; the thermal spread on this machine is of the same order for S2, so only the shuffle and segment differences are clearly outside it). S7 is 9 s longer with a slower last request; cand9 had 0.2196 on the same scenario, so this is inside what earlier candidates showed. No regression found; soaks continue.
+
+Leaderboard 18:47 KST: three teams listed (ours not among them); no evaluation feedback in the repo.
+
+## 2026-12-10 18:47 - 22:50: cand11 soak 1 (`c11_all86_k3`)
+
+86 books, 516 requests, k=3, image as built: 0 errors, no non-200, no patch failure, server peak 23362 MiB.
+
+| | cand10 | cand11 |
+|---|---|---|
+| TTFT mean / max | 122 / 1014 s | 75 / 726 s |
+| TTFT ratio max, requests > 5 x | 8.0, 9 | 6.8, 3 |
+| TPOT max | 206 ms | 194 ms |
+| longest request | 1017 s | 726 s |
+| accuracy (summary / next / blank) | 0.3523 / 0.9177 / 0.9730 | 0.3489 / 0.9177 / 0.9730 |
+| next / blank answers vs `c10_all86_k3` | | 430 of 430 identical |
+
+The four books with the block-boundary problem, worst sibling TTFT: book 55 425 -> 70 s, book 69 52 -> 1 s, book 65 37 -> 1 s, book 40 1014 -> 726 s. Remaining worst ratios (book 32 at 6.2-6.8 x) are queueing, the same requests as in the cand10 run.
+
+Book 40 (248k tokens, 228 of the 267 blocks) is only half fixed: its three `next` siblings now finish with the summary (202 s, before 1013 s), the two `blank` siblings are still late (722-726 s). The log still shows junctions with "resume 0" for the largest books (`blank/8/0`, `blank/2/1`). Not verified by trace, my reading: these arrive after the next cold book has started; a finished request's blocks are released tail first, so the kept state blocks of the big book are the first to be reused while most of its attention blocks are still cached, and the sibling then has an attention match without a state match. That is the capacity limit of a book that fills 85 % of the pool, not the block-boundary case this patch addresses.
+
+## 2026-12-10 22:50 - 2026-12-11 02:01: cand11 soak 2 (`c11_all86_k2.2`); submitted as v0.10.0
+
+86 books, 516 requests, k=2.2 (sustained overload): 0 errors, no non-200, no patch failure, server peak 23364 MiB.
+
+| | cand9 (cap 3000) | cand10 | cand11 |
+|---|---|---|---|
+| duration | 12272 s | 11102 s | 10936 s |
+| longest request | 3450 s | 2645 s | 2219 s |
+| TTFT mean / max | | 599 / 2606 s | 378 / 2179 s |
+| TTFT ratio > 10 x, max | 247, 28.3 | 81, 14.9 | 8, 11.0 |
+| accuracy | 0.8424 | 0.8410 | 0.8411 |
+
+Next / blank answers: 4 of 430 differ from `c10_all86_k2.2` and 4 from `c11_all86_k3`, all among the requests that flip between runs of every candidate (`next/25/1`, `blank/67/0`, `blank/69/1`, `next/102/0`, `blank/124/0`, `next/136/0`) plus `blank/122/0`. Per-kind means: summary 0.345, next 0.918, blank 0.974.
+
+Decision: cand11 passed every check cand10 passed (start, keep-alive race, eight scenarios, both soaks: 12 runs, 0 errors) and is better where it differs (86-book soak worst TTFT ratio 8.0 -> 6.8, overload soak requests over 10 x 81 -> 8, longest request 2645 -> 2219 s). Submitted in place of cand10.
+
+**v0.10.0 = cand11**, pushed 2026-12-11 02:01 KST (digest sha256:955dbb4a..., image id sha256:575f12e4...). The user was away and had delegated the decision ("너가 판단하에 제출해", "정각 지나면 너가 판단하에 성능젤좋은걸로 제출하고 계속 진행해").
+
+Leaderboard at submission time: seven teams listed, ours not among them; nothing about v0.9.0 has come back. New rows appeared about 35 minutes after midnight, which suggests evaluation is triggered by pushes made after the opening time (my inference; v0.9.0 was pushed ten hours before it).
