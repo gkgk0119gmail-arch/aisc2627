@@ -28,4 +28,10 @@ ENV AISC_DETOK_SUFFIX=${AISC_C10_DEFAULT}
 # cand11: extra recurrent-state checkpoint for siblings (AISC_C11_DEFAULT=1)
 ARG AISC_C11_DEFAULT=0
 ENV AISC_PRE_CKPT=${AISC_C11_DEFAULT}
+# cand12: larger host KV store where the container allows it (AISC_STORE_TARGET_DEFAULT=256; 64 = as before)
+ARG AISC_STORE_TARGET_DEFAULT=64
+ENV KV_OFFLOAD_TARGET_GIB=${AISC_STORE_TARGET_DEFAULT}
+# cand12: admit requests whose book is in the host store ahead of cold books when it fits (AISC_C12_DEFAULT=1)
+ARG AISC_C12_DEFAULT=0
+ENV AISC_HOST_WARM=${AISC_C12_DEFAULT}
 ENTRYPOINT ["/opt/submission/entrypoint.sh"]

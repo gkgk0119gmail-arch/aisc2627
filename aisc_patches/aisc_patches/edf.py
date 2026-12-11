@@ -30,7 +30,40 @@ Scope: the gate and the order look at the first AISC_EDF_SCAN (default 96) waiti
 16-request cache-aware window, because in a deep backlog a short book arrives far behind that window. Cached
 prefixes are still only looked up for the window (deepest first, as upstream); beyond it only requests of
 cold books are moved. Below the gate (fewer than AISC_SJF_BOOKS cold books waiting) nothing changes.
+
+AISC_HOST_WARM=1 (off in every image up to cand11): a waiting request whose book is no longer in the GPU
+cache but was prefilled completely before (so its blocks are in the host store) is a sub-second job (a host
+load plus the question), yet for every rule above it is a cold book with a book-sized cost. With the switch
+on such a request goes right after the GPU-cached ones, in arrival order, if
+  (a) its whole book fits into the blocks that are free now beside the reservations of the prefills in flight
+      (the rule upstream applies to a host load). One that does not fit stays a cold book for the order: a
+      request that cannot be admitted stops the admission loop, so putting it first would hold back a cold
+      book that does fit; and
+  (b) it does not hold back the next cold book for long. If that book still fits beside it, nothing is
+      lost. Otherwise it goes ahead only while
+        - the cold book could not start now anyway (it does not fit, or a cold prefill is in flight: prefills
+          run one at a time), and
+        - the cold book has been kept waiting at the head with the prefill pipeline idle for less than its
+          allowance, AISC_HOST_WARM_HOLD (default 0.25) x its own solo prefill time, at least 5 s, and
+        - no request that stays in the cold order is past its deadline (which includes the AISC_EDF_CAP start
+          time). Once one is, the load is more than the server can carry inside the limits, the remaining
+          job is to keep every request clear of the client's 3600 s, and the deadline order with the cap is
+          the tested protection for that: nothing jumps the line any more.
+      History: with (a) alone a steady stream of such requests keeps the pool occupied and a long cold book
+      at the head never finds room (`shuf40_bighw_k2`: a 204k-token book waited 3157 s; the three longest
+      books spent 109, 232 and 72 s at the head). A strict version (go ahead only if the cold book fits
+      beside it or a long cold prefill is in flight) gave the whole gain back (`shuf40_c12_k2`: revisit
+      median 564 s against 54 s), because the head cold book is waiting for room most of the time (3614 s of
+      a 4343 s run) and that is exactly when a host copy can use the free blocks.
+      With the allowance but without the "nobody is late" condition (`shuf40_c12c_k2`, `shuf40_c12d_k2`) the
+      revisit median was 302 / 256 s, but the request at the end of the deadline order (a revisit of the
+      234k-token book, too large to ever fit beside anything) waited 3227 / 3191 s against 2793 s without
+      the switch: every host copy that goes ahead is paid for by the end of the line.
+This applies below the gate as well. Which books the host store holds is tracked here (most recently completed last, up to
+AISC_HOST_WARM_TOKENS prompt tokens, default 90 % of the store size at 20.05 MB per 1088-token block); a
+wrong guess only costs that request its place in the order.
 """
+import collections
 import itertools
 import os
 import statistics
@@ -54,8 +87,18 @@ def enable(_log):
     scan = int(os.environ.get("AISC_EDF_SCAN", "96"))
     cap = float(os.environ.get("AISC_EDF_CAP", "0"))
     debug = os.environ.get("AISC_EDF_DEBUG") == "1"
+    warm_on = os.environ.get("AISC_HOST_WARM") == "1"
+    try:
+        store_gib = float(os.environ.get("KV_OFFLOAD_GIB") or 64)
+    except ValueError:
+        store_gib = 64.0
+    warm_cap = int(os.environ.get("AISC_HOST_WARM_TOKENS") or store_gib * 2 ** 30 / 20054016 * 1088 * 0.9)
+    warm = collections.OrderedDict()  # book -> prompt tokens of its longest completed request, oldest first
+    hold_frac = float(os.environ.get("AISC_HOST_WARM_HOLD", "0.25"))
+    held = {}  # request id -> [seconds it was the next cold book without room and without a prefill running, last seen]
     orig_reorder = Scheduler._reorder_waiting_by_cached_prefix
-    state = {"on": False, "n_on": 0, "samples": [], "scale": prior, "n_s": 0, "n_moves": 0}
+    state = {"on": False, "n_on": 0, "samples": [], "scale": prior, "n_s": 0, "n_moves": 0,
+             "warm_sum": 0, "n_warm": 0, "n_stop": 0}
 
     def book_of(r):
         b = getattr(r, "_aisc_book", None)
@@ -68,11 +111,26 @@ def enable(_log):
             r._aisc_book = b
         return b
 
+    def mark_warm(r):
+        n = r.num_prompt_tokens
+        if n < 20000:
+            return
+        b = book_of(r)
+        old = warm.pop(b, 0)
+        warm[b] = max(old, n)
+        state["warm_sum"] += warm[b] - old
+        while state["warm_sum"] > warm_cap and len(warm) > 1:
+            _, m = warm.popitem(last=False)
+            state["warm_sum"] -= m
+
     def observe(self, now):
         """Measure seconds per unit on cold prefills that complete (admission -> last prompt token scheduled)."""
         for r in self.running:
             st = getattr(r, "_aisc_pf", None)
             done = r.num_computed_tokens >= r.num_prompt_tokens
+            if warm_on and done and not getattr(r, "_aisc_warm", False):
+                r._aisc_warm = True
+                mark_warm(r)
             if st is None:
                 r._aisc_pf = st = [now, r.num_computed_tokens, done]
                 continue
@@ -126,6 +184,7 @@ def enable(_log):
                     slots.append(i)
         scale = S * state["scale"]
         deadline = {}  # cold book -> deadline of its oldest waiting request
+        dl_req = {}  # slot -> deadline of that request
         for i in slots:
             if cached[i]:
                 continue
@@ -135,9 +194,67 @@ def enable(_log):
             if cap > 0:
                 d = min(d, max(cap - state["scale"] * u, 0.0))
             d += r.arrival_time
+            dl_req[i] = d
             b = book_of(r)
             if d < deadline.get(b, float("inf")):
                 deadline[b] = d
+        warm_slots = set()  # slots whose book is in the host store and may go ahead of the cold books now
+        if warm_on and warm:
+            bs = self.cache_config.block_size
+            cand = [i for i in slots if not cached[i] and head[i].num_prompt_tokens >= 20000
+                    and book_of(head[i]) in warm]
+            if cand:
+                try:
+                    reserved = self._inflight_prefill_reserved_blocks()
+                    avail = (self.kv_cache_manager.block_pool.get_num_free_blocks() - reserved
+                             - self._spec_decode_step_blocks)
+                except Exception:  # noqa: BLE001
+                    reserved, avail = 0, -1
+                need = {i: (head[i].num_prompt_tokens + bs - 1) // bs + 9 for i in cand}
+                cand = [i for i in cand if need[i] <= avail]
+                # the next cold book: first of the remaining requests in the order they would get below
+                cset = set(cand)
+                rest = [i for i in slots if not cached[i] and i not in cset]
+                need_next = 0
+                stop = False  # the next cold book may not be held back (any longer)
+                if rest:
+                    gate = len({book_of(head[i]) for i in rest}) >= min_books
+                    nxt = min(rest, key=lambda i: (deadline[book_of(head[i])] if gate else 0.0, i))
+                    r = head[nxt]
+                    need_next = (r.num_prompt_tokens + bs - 1) // bs + 9
+                    rid = getattr(r, "request_id", None) or id(r)
+                    e = held.get(rid)
+                    if need_next > avail and reserved < 8:  # waiting for room, nothing being prefilled
+                        if e is None:
+                            if len(held) > 512:
+                                for k in [k for k, v in held.items() if v[1] < now - 600]:
+                                    del held[k]
+                            e = held[rid] = [0.0, now]
+                        e[0] += min(now - e[1], 2.0)
+                        e[1] = now
+                    elif e is not None:
+                        e[1] = now
+                    solo = state["scale"] * units(r.num_prompt_tokens)
+                    stop = ((e is not None and e[0] >= max(5.0, hold_frac * solo))
+                            or any(dl_req[i] <= now for i in rest))
+                    if stop and cand:
+                        state["n_stop"] += 1
+                        if state["n_stop"] in (1, 2, 5, 20, 100, 500, 2000, 10000):
+                            _log("edf: host-warm stop #%d: cold book of %d tokens (waited %.0f s, held %.0f s) goes "
+                                 "first, %d host copies stay behind it", state["n_stop"], r.num_prompt_tokens,
+                                 now - r.arrival_time, e[0] if e else 0.0, len(cand))
+                for i in sorted(cand, key=lambda i: (head[i].arrival_time, i)):
+                    if need[i] > avail:
+                        continue
+                    if need_next and avail - need[i] < need_next:  # it takes room the next cold book needs
+                        if stop or (need_next <= avail and reserved < 8):  # held long enough / could start now
+                            continue
+                    warm_slots.add(i)
+                    avail -= need[i]
+            moved = {book_of(head[i]) for i in warm_slots}
+            left = {book_of(head[i]) for i in slots if not cached[i] and i not in warm_slots}
+            for b in moved - left:  # a book all of whose requests go ahead does not count as cold for the gate
+                deadline.pop(b, None)
         on = len(deadline) >= min_books
         if on != state["on"]:
             state["on"] = on
@@ -146,15 +263,57 @@ def enable(_log):
                 if state["n_on"] <= 20 or state["n_on"] % 50 == 0:
                     _log("edf: deadline order ON (%d cold books waiting, activation #%d, scale %.3f s/unit)",
                          len(deadline), state["n_on"], state["scale"])
-        if not on:
+        if not on and not warm_slots:
             return orig_reorder(self)
 
         def key(i):
             if cached[i]:
                 return (0, -cached[i], 0.0, i)  # cached prefix first, deepest first (as upstream)
-            return (1, 0, deadline[book_of(head[i])], i)  # then cold books by deadline, arrival order inside
+            if i in warm_slots:
+                return (1, 0, head[i].arrival_time, i)  # then books with a host copy that fit now
+            # then cold books: by deadline above the gate, in arrival order below it
+            return (3, 0, deadline[book_of(head[i])] if on else 0.0, i)
 
         order = sorted(slots, key=key)
+        if debug and now - state.get("t_snap", 0.0) >= 20.0:
+            try:
+                # development: the queue as this call leaves it. Per request: prompt kilotokens, class (c cached,
+                # h host copy going ahead, d cold, - not touched), cached kilotokens, seconds waited, seconds to deadline
+                state["t_snap"] = now
+                sset = set(slots)
+                new_at = dict(zip(slots, order))
+                out = []
+                for pos in range(min(len(head), 28)):
+                    src = new_at.get(pos, pos)
+                    r = head[src]
+                    if src not in sset:
+                        try:
+                            c = get_num_cached(r) if r.status == RequestStatus.WAITING else -1
+                        except Exception:  # noqa: BLE001
+                            c = -2
+                        out.append("%dk/-/%s/%d/%d" % (r.num_prompt_tokens // 1000, c // 1000 if c >= 0 else c,
+                                                        r.num_computed_tokens // 1000, now - r.arrival_time))
+                        continue
+                    cl = "c" if cached[src] else ("h" if src in warm_slots else "d")
+                    dl = deadline.get(book_of(r))
+                    out.append("%dk/%s/%d/%d/%s%s" % (r.num_prompt_tokens // 1000, cl, cached[src] // 1000,
+                                                       now - r.arrival_time, "%d" % (dl - now) if dl is not None else "x",
+                                                       "w" if book_of(r) in warm else ""))
+                old = []  # where the requests that have waited longest stand (position:kilotokens:class:cached)
+                for pos in range(len(head)):
+                    src = new_at.get(pos, pos)
+                    r = head[src]
+                    if now - r.arrival_time >= 1500 and len(old) < 8:
+                        cl = "-" if src not in sset else ("c" if cached[src] else ("h" if src in warm_slots else "d"))
+                        try:
+                            c = get_num_cached(r)
+                        except Exception:  # noqa: BLE001
+                            c = -1
+                        old.append("%d:%dk:%s:%d:%s" % (pos, r.num_prompt_tokens // 1000, cl, c, r.status))
+                _log("edf: queue %d waiting, %d slots, on=%s, free %d: %s | old: %s", len(self.waiting), len(slots),
+                     on, self.kv_cache_manager.block_pool.get_num_free_blocks(), " ".join(out), " ".join(old))
+            except Exception as e:  # noqa: BLE001
+                _log("edf: queue snapshot failed %r", e)
         if order == slots:
             return
         last = max(slots) + 1  # nothing beyond the last moved slot needs touching
@@ -166,6 +325,11 @@ def enable(_log):
         for r in reversed(reordered):
             self.waiting.prepend_request(r)
         state["n_moves"] += 1
+        if warm_slots:
+            state["n_warm"] += 1
+            if state["n_warm"] in (1, 2, 5, 20, 100, 500, 2000):
+                _log("edf: host-warm move #%d: %d of %d slots go ahead on their host copy, %d books tracked",
+                     state["n_warm"], len(warm_slots), len(slots), len(warm))
         if debug and (state["n_moves"] <= 40 or state["n_moves"] % 50 == 0):
             first = reordered[slots[0]]
             _log("edf: move #%d: %d slots, %d cold books; head now %d tokens, waited %.0f s, slack %.0f s",

@@ -510,3 +510,24 @@ r["output_tokens"] = len(tokenizer.encode(r["output"], add_special_tokens=False)
 - Baseline은 "KV Cache: BF16"으로 측정되므로 FP8 KV 사용 시 정확도 기준(평균 95%, 요청별 60%)만 충족하면 됨.
 - AutoclickerI의 attention 내부 INT8 activation 질문(20135718)은 미답변.
 - URL: https://github.com/AISystemChallenge/AISystemChallenge.github.io/discussions/1#discussioncomment-20104823
+
+---
+
+## 2026-12-11 재확인 (08:30 KST, 댓글 22개 전부 다시 읽음)
+
+새로 달린 사무국 답변과, 아직 답변이 없는 질문만 적는다. 규칙 페이지 최종 수정 헤더는 그대로이고 `AISystemChallenge/2627` 저장소도 ef2c45b 그대로다.
+
+- **평가 대상 제출과 결과 통지** (chichochoi 20278537, 사무국 답변 2026-12-10 04:38 / 05:29 UTC):
+  > 리더보드는 평가 완료 시 실시간으로 갱신되며, 평가 기준을 충족한 결과만 반영됩니다.
+  > 평가 접수 여부, 평가 결과 및 실패 유형은 등록하신 이메일로 안내드리오니 참고하시기 바랍니다.
+
+  > 12월 10일 10:00(KST) 이후 제출 건부터 평가가 진행됩니다.
+  - 따라서 v0.9.0(12-10 00:02 KST push)은 평가되지 않았고, v0.10.0(12-11 02:01 KST)이 평가된 첫 제출이다. 접수·결과·실패 유형은 팀 등록 이메일로 온다(저장소에는 아무것도 오지 않는다).
+- **디스크** (hyunnnchoi 20249314, 사무국 2026-12-10 01:28 UTC): 사용 가능 디스크 1TB, NVMe SSD, 별도 마운트 없이 컨테이너 파일시스템 그대로, GPUDirect Storage 사용 불가.
+- **무손실 가중치 압축** (AutoclickerI 20256505, 사무국 2026-12-10 02:42 UTC): 허용 여부를 직접 답하지 않음.
+  > 홈페이지에 안내된 Rules를 준수하는 범위 내에서 제출이 가능합니다. 다만, 제출물 검토 과정에서 부적절한 사항이 확인될 경우 별도 공지 없이 수상 대상에서 제외될 수 있으니 참고하시기 바랍니다.
+- **INT8 어텐션 / 희소 프리필 / 후기 레이어 eviction** (AutoclickerI 20135718, 사무국 2026-12-07 08:05 UTC): 답변 거절.
+  > 문의하신 세부 평가 기준 및 평가 환경에 대해서는 추가 안내가 어려운 점 양해 부탁드립니다.
+- **이미지 형식** (YounghunGo 20292309, 미답변): 다른 팀의 v0.2.0 이 "이미지 pull/digest 검증 실패"로 평가되지 않았다는 통지를 받았다고 함. 그 이미지는 OCI image index(attestation manifest 포함) 형식이었고, 직후 다시 낸 v0.2.1 은 일일 제출 횟수 초과로 접수되지 않았다고 함(평가가 시작되지 못한 제출도 횟수에 들어가는지는 미답변).
+  - 우리 v0.10.0 은 `application/vnd.docker.distribution.manifest.v2+json` 단일 플랫폼(linux/amd64) manifest 이고 attestation 이 없다(`docker manifest inspect -v` 로 확인). 앞으로도 같은 방식(`docker build` 후 `docker push`, buildx attestation 없이)으로 낸다.
+- 미답변(12-11 08:30 KST 기준): 강화학습 기반 스케줄러 허용 여부(20280469), 발표 평가 진출 등수(20288107), 최고 점수와 최신 제출 중 무엇이 반영되는지(20290089; 규칙 페이지에는 "유효한 평가 결과 중 가장 높은 QPS"라고 되어 있음), 리더보드에 QPS 값 공개 요청(20290764), 최종 평가 시나리오가 리더보드 시나리오와 같은지(20295524).

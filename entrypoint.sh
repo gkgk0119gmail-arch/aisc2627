@@ -6,7 +6,7 @@ set -euo pipefail
 #  - FP8 KV cache with a fixed pool (5.5 GiB ≈ 349k tokens; 5.0 GiB when the MTP head is loaded)
 #  - input embedding table kept in pinned host memory (aisc_patches AISC_EMBED_UVA), weights stay BF16
 #  - prefill chunk 2176 = 2 × the hybrid Mamba block (1088 tokens with FP8); sub-block chunks are slow
-#  - host KV offload (64 GiB of the 512 GiB container RAM) + cache-aware admission: siblings of a resident book
+#  - host KV offload (64 GiB, or up to KV_OFFLOAD_TARGET_GIB of the 512 GiB container RAM) + cache-aware admission: siblings of a resident book
 #    are admitted first and evicted books are reloaded from host instead of re-prefilled
 #  - decode protection: prefill only every 2nd engine step (AISC_FORCE_PSI keeps it active under backlog)
 #  - MTP speculative decoding with the checkpoint's own MTP head (AISC_MTP=1, allowed by the organizers)
@@ -53,6 +53,40 @@ export AISC_PRE_CKPT=${AISC_PRE_CKPT:-0}
 # 0 / 640 with this setting). Let the client be the side that closes idle connections.
 export VLLM_HTTP_TIMEOUT_KEEP_ALIVE=${VLLM_HTTP_TIMEOUT_KEEP_ALIVE:-3600}
 if [[ $AISC_MTP == 1 ]]; then KV_DEFAULT=5368709120; else KV_DEFAULT=5905580032; fi
+# Host KV store size (GiB). The store is an mmap in /dev/shm that vLLM pre-faults and pins at start; one 1088-token
+# block is 20.05 MB, so 64 GiB holds about 25 books and the 89 dataset books that fit the context need 200 GiB.
+# KV_OFFLOAD_TARGET_GIB > 64 asks for a larger store where the container allows it: the size becomes
+# min(target, free /dev/shm - 1, cgroup memory limit - 48, MemAvailable - 48), never below 64 (the size every
+# earlier image used). KV_OFFLOAD_GIB set explicitly wins.
+if [[ -z "${KV_OFFLOAD_GIB:-}" ]]; then
+  KV_OFFLOAD_GIB=$(python3 - <<'PYEOF' || echo 64
+import os, shutil
+G = 2 ** 30
+target = int(os.environ.get("KV_OFFLOAD_TARGET_GIB", "64"))
+size = 64
+if target > 64:
+    caps = [target, shutil.disk_usage("/dev/shm").free / G - 1]
+    for p in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            v = open(p).read().strip()
+        except OSError:
+            continue
+        if v.isdigit() and int(v) < 2 ** 50:
+            caps.append(int(v) / G - 48)
+        break
+    for line in open("/proc/meminfo"):
+        if line.startswith("MemAvailable:"):
+            caps.append(int(line.split()[1]) / 2 ** 20 - 48)
+    size = max(64, int(min(caps)))
+print(size)
+PYEOF
+)
+fi
+export KV_OFFLOAD_GIB
+#  AISC_HOST_WARM=1  needs AISC_EDF: a waiting request whose book left the GPU cache but is in the host store is
+#                    admitted right after the GPU-cached ones when its book fits into the free blocks, instead of
+#                    being ordered like a cold book of that length
+export AISC_HOST_WARM=${AISC_HOST_WARM:-0}
 DEFAULT_ARGS=(
   --language-model-only
   --max-model-len "${MAX_MODEL_LEN:-262144}"
@@ -61,7 +95,7 @@ DEFAULT_ARGS=(
   --max-num-seqs 16
   --kv-cache-dtype fp8
   --kv-cache-memory-bytes "${KV_CACHE_BYTES:-$KV_DEFAULT}"
-  --kv-offloading-backend native --kv-offloading-size "${KV_OFFLOAD_GIB:-64}"
+  --kv-offloading-backend native --kv-offloading-size "$KV_OFFLOAD_GIB"
   --cache-aware-admission-window 16 --cache-aware-admission-threshold 0.0
   --prefill-schedule-interval 2
 )
@@ -82,7 +116,7 @@ free, total = torch.cuda.mem_get_info()
 budget = min(free, float(os.environ.get('GPU_BUDGET_GIB', '24')) * 2**30)
 reserve = float(os.environ.get('GPU_RESERVE_GIB', '0.3')) * 2**30
 print(f'{(budget - reserve) / total:.4f}')")
-echo "[entrypoint] gpu_memory_utilization=$GPU_UTIL AISC_EMBED_UVA=$AISC_EMBED_UVA AISC_FORCE_PSI=$AISC_FORCE_PSI AISC_MTP=$AISC_MTP AISC_SJF=$AISC_SJF/$AISC_SJF_BOOKS ATTN_BF16=$AISC_ATTN_BF16 DCE=$AISC_DCE/$AISC_DCE_L31 TOK_REUSE=$AISC_TOK_REUSE EDF=$AISC_EDF/cap$AISC_EDF_CAP MTP_TAIL=$AISC_DCE_MTP_TAIL PMU=$AISC_PMU FINE_HITS=$AISC_FINE_HITS DETOK_SUFFIX=$AISC_DETOK_SUFFIX PRE_CKPT=$AISC_PRE_CKPT args: $* ${VLLM_EXTRA_ARGS:-}"
+echo "[entrypoint] gpu_memory_utilization=$GPU_UTIL AISC_EMBED_UVA=$AISC_EMBED_UVA AISC_FORCE_PSI=$AISC_FORCE_PSI AISC_MTP=$AISC_MTP AISC_SJF=$AISC_SJF/$AISC_SJF_BOOKS ATTN_BF16=$AISC_ATTN_BF16 DCE=$AISC_DCE/$AISC_DCE_L31 TOK_REUSE=$AISC_TOK_REUSE EDF=$AISC_EDF/cap$AISC_EDF_CAP MTP_TAIL=$AISC_DCE_MTP_TAIL PMU=$AISC_PMU FINE_HITS=$AISC_FINE_HITS DETOK_SUFFIX=$AISC_DETOK_SUFFIX PRE_CKPT=$AISC_PRE_CKPT HOST_KV=${KV_OFFLOAD_GIB}GiB HOST_WARM=$AISC_HOST_WARM args: $* ${VLLM_EXTRA_ARGS:-}"
 # shellcheck disable=SC2086
 exec vllm serve "${MODEL_PATH:-/model}" \
   --served-model-name "${SERVED_MODEL_NAME:-submission}" \

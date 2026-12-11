@@ -1088,7 +1088,7 @@ Start check: ready in 156 s, 23424 MiB after ready, all patches reported enabled
 
 Same kind of worst case in both (books of 74-103k tokens that arrive while the two 247k books hold the queue), a different book ends up last in each run. Ratios use the fitted solo estimate (0.283 k + 0.00334 k^2 s), so the margin to the 10 x limit is about 20 % for cand10 and 27 % for cand9 on this scenario. Not an improvement of cand10 on this axis; it is the same policy with a different service order.
 
-Leaderboard: opened 10:00 KST with an empty file (`rank,team` only); first row appeared at 11:16 KST (one team, not ours). The file holds only rank and team name, at most 10 rows. Organizers' answer (Q&A, 12-07): "개별 성능 평가 및 리더보드 반영은 12월 10일 10:00부터 가능" - whether tags pushed before that time are evaluated is not stated; no feedback in our repo as of 11:20.
+Leaderboard: opened 10:00 KST with an empty file (`rank,team` only); first row appeared at 11:16 KST (one team; whether it is ours is not known, I do not have our team name). The file holds only rank and team name, at most 10 rows. Organizers' answer (Q&A, 12-07): "개별 성능 평가 및 리더보드 반영은 12월 10일 10:00부터 가능" - whether tags pushed before that time are evaluated is not stated; no feedback in our repo as of 11:20.
 
 ## 2026-12-10 10:45 - 13:55: cand10 soak 2 (`c10_all86_k2.2`), answer variation across runs
 
@@ -1206,3 +1206,102 @@ Decision: cand11 passed every check cand10 passed (start, keep-alive race, eight
 **v0.10.0 = cand11**, pushed 2026-12-11 02:01 KST (digest sha256:955dbb4a..., image id sha256:575f12e4...). The user was away and had delegated the decision ("너가 판단하에 제출해", "정각 지나면 너가 판단하에 성능젤좋은걸로 제출하고 계속 진행해").
 
 Leaderboard at submission time: seven teams listed, ours not among them; nothing about v0.9.0 has come back. New rows appeared about 35 minutes after midnight, which suggests evaluation is triggered by pushes made after the opening time (my inference; v0.9.0 was pushed ten hours before it).
+
+## 2026-12-11 02:40 - 04:05: after v0.10.0. Edge of capacity, the 248k book, where decode time goes
+
+**Leaderboard.** A new team ("NXC") appeared between 02:37 and 02:42, 36-41 minutes after our push, at rank 6 of 8; by 03:44 there were nine teams and that row was 7th. Whether NXC is our team is not known to me (the team name is not recorded anywhere in the workspace); the timing fits. States are logged in `results/leaderboard_log.txt`.
+
+**cand11 on the sample at tighter time scales** (`c11_S1_k2.0`, `c11_S1_k2.2`): both 0.1083, 0 errors, last request 0.25 s, worst TTFT 4.6-4.7 x. cand9 had 0.1075 at k=2.0 (different thermal state, so not a clean comparison). The sample keeps up down to k=2.0.
+
+**Book 40 (248k tokens) in cand11**, traced (`big40_k3`, books 39-42): the two `blank` siblings first see the state at B = 246976 (the extra checkpoint works), fail to get blocks five times while the summary and three `next` siblings hold the pool (228 blocks for the book plus 7 per running request, pool 267), lose the cached state when the pool turns over, and are served 40 s after their book-mates once the summary has finished, with a full hit at 248064. No second prefill of the book. So what remains for a book of this size is waiting for blocks, not wasted computation; my earlier reading (state blocks reused first) is consistent with the trace but the trace does not show which blocks were reused.
+
+**Decode, solo** (`dec_util`, one request at a time, GPU sampled every 100 ms): summaries are long (book 32: 1166 output tokens at 26.9 ms per token, book 5: 895 at 31.4 ms), so ten summaries are about 300 s of decode in a 1662 s run here. During decode the GPU reports 99 % utilisation and 55-64 % memory utilisation: decode steps are GPU-bound (memory traffic), not waiting on the CPU.
+
+**The local card is throttled.** In the same log the core clock is about 1000 MHz during prefill (205 W of the 280 W limit) and 620-800 MHz during decode, against 1800 MHz when idle. This looks like thermal throttling of the card (not verified which sensor). Consequences: absolute local times understate what the card could do, they drift with thermal state (seen before as 5-9 % between runs), and the ratio between this machine and the evaluation GPU is larger and less certain than a comparison of specifications suggests. GPU settings are not to be changed (user's decision), so comparisons must stay interleaved or be read with that spread.
+
+Not pursued: MTP draft length 2 / 3 again (measured twice: 1-4 % under overload on this card, costs 10 / 13 instead of 7 blocks per running request, which hurts books above about 200k tokens).
+
+**Request-shape check, cand11 against cand9** (`smoke_cand11.json`, `smoke_cand9.json`; 20 cases on two books: short / long prompt, streaming and not, `stream_options.include_usage`, `echo`, `stop`, `max_tokens=1`, `logprobs`, `n=2`, sampling with a seed, a list of prompts, a second book, the first book again, chat completions short and streamed, wrong model name, oversized `max_tokens`, empty prompt, non-ASCII prompt tail): every case gives the same status code, text, finish reason, usage, number of stream chunks and error body on both images. The detokenizer and tokenizer patches of cand10 / cand11 do not change any of these paths.
+
+## 2026-12-11 04:10 - 08:21: all 86 books in shuffled order (stopped), where the system stands
+
+`c11_all86_shuf_k3` (516 requests, request order shuffled across all 86 books, k=3) was stopped by me after 4 h 10 min, before the client finished: the queue was 76-125 waiting requests from the first hour on (server statistics: prefix cache hit rate 12-25 %, host hit rate 5-22 %), so most requests found neither their book on the GPU nor in the 64 GiB host cache and needed a cold prefill. That is offered work of roughly one book prefill per request, several times the capacity of any single-GPU system, and requests were hitting the 3600 s client limit. The client wrote its result files when I removed the server: 321 requests completed (268 of them over 10 x TTFT, 54 took more than 3000 s, longest 3585 s), **104 had already failed with the client's 3600 s timeout before I stopped the run**, and 91 are `ClientPayloadError` from streams cut by the removal. So in this scenario cand11 does produce errors: the deadline cap (2700 s) orders the queue but cannot serve more work than there is capacity for. The server log up to the stop is kept as `server_partial.log`. The planned cand10 run of the same scenario was cancelled.
+
+What it does and does not say: the shuffle of the ten sample books (`c11_shuf_k3`, passed, mean TTFT 84 s) keeps every book within reach of the caches; a shuffle over 86 books removes locality altogether. A hidden scenario of that kind would be infeasible for the baseline as well, so I do not treat it as a design target. It is not evidence about cand11 versus cand10.
+
+Where the remaining time goes, as far as measured: (1) cold prefill, one pass per book: on this card the non-attention part is about 0.9 s per 2176-token chunk at 1000 MHz core clock, i.e. roughly 0.5 s at the unthrottled clock against about 0.4 s for the bare matrix products, and the attention part matches the size of the product it computes (estimates from parameter counts, not profiles); (2) decode steps, GPU-bound by memory traffic; (3) decode-only steps while the next book waits for blocks (15-17 % of an overloaded run here). Each book is now prefilled once, including the block-boundary cases. I have no measured lever left above about 2 % that does not change model outputs; approximations inside the accuracy budget (skipping work for book tokens) were tried once (late-layer fill, rejected) and are the kind of technique the organizers declined to rule on.
+
+## 2026-12-11 08:25 - 09:52: Q&A re-read, host store size under revisits (part L)
+
+**Q&A, re-read 08:30** (details in `RULES_qna.md`): only submissions made after 12-10 10:00 KST are evaluated, so v0.9.0 never was and v0.10.0 is our first evaluated image; receipt, result and failure type go to the team's registered e-mail; the leaderboard lists only results that meet the criteria. Another team's OCI image index with attestation manifests failed "image pull / digest verification"; ours is a single-platform docker v2 manifest (checked with `docker manifest inspect -v`). The rules page counts a team's highest valid QPS over all its submissions.
+
+**Why the shuffled 86-book run collapsed.** The host store is a pre-faulted mmap in `/dev/shm` (`shared_offload_region.py`), one row of 20.05 MB per 1088-token block. 64 GiB hold 3426 rows, about 25 books; the 89 dataset books that fit the context need 10692 rows = 200 GiB. In a shuffled order over 86 books most requests therefore found their book neither on the GPU nor in the store. The container limit is 512 GiB for memory and shm, so the store size is a free parameter that was never raised (noted on 12-07, not followed up).
+
+**`shuf40_big_k2`**: cand11 image, `KV_OFFLOAD_GIB=192` (`--shm-size 200g`), 40 books (every other one of the 86) in shuffled request order, k=2, scheduler trace on.
+
+| | value |
+|---|---|
+| start | 202 s (162 s with 64 GiB: the pre-fault runs at about 3.2 GiB/s here) |
+| errors / duration | 0 / 4261 s for a last arrival at 4087 s (normalized 0.1127 of a 0.1174 ceiling) |
+| hits | 34.5 % GPU, 74.8 % of the rest from the host store |
+| first request of a book (40) | TTFT median 619 s, max 2691 s |
+| request arriving after its book was prefilled (151) | TTFT median 577 s, p90 1239 s, max 2793 s; 146 of them above 30 s |
+| TTFT above 10 x the solo estimate | 104 of 240 |
+| server peak | 23473 MiB |
+
+- The store does its job: the run finishes 174 s after the last arrival where the 86-book run with 64 GiB had 104 client timeouts (different size, so not a like-for-like comparison; the control arm with 64 GiB on these 40 books is still to run).
+- The latency is still bad, and the trace says why: once a host load is tried it is admitted quickly (136 loads, median 1.8 s from the first attempt to the allocation), but the request waits its turn as if it were a cold book. Example: `0-bda27c11` (193k tokens) finds its book on the GPU at 3038 s, fails one allocation (2 blocks free), loses the GPU copy and is tried again only at 3625 s.
+- So the store size and the order have to change together. Order patch written (`AISC_HOST_WARM=1` in `edf.py`, development package): a waiting request whose book is tracked as held by the host store and fits into the blocks free now (beside the reservations of prefills in flight, the rule upstream applies to a host load) goes right after the GPU-cached ones; one that does not fit stays in the cold order, because a failed allocation stops the admission loop and would hold back a cold book that fits. Unit checks against a fake scheduler in scratchpad `test_warm.py` (7 cases) pass; the existing `scripts/lab/test_edf.py` cases are unchanged.
+- Entry point: `KV_OFFLOAD_TARGET_GIB` (image arg `AISC_STORE_TARGET_DEFAULT`, 64 = as before) sizes the store as min(target, free shm - 1, cgroup limit - 48, MemAvailable - 48), never below 64; checked for seven combinations of `--shm-size` / `--memory`. New script `scripts/revisit_stats.py` splits TTFT by first request of a book / arrived during its prefill / arrived after it.
+
+cand11 on the ten sample books, same split (`c11_S4_k3`, `c11_shuf_k3`): requests arriving after their book's prefill have a median of 0.4 / 0.6 s but p90 98 / 101 s and max 434 / 142 s (11 and 9 of 43 above 30 s). Runs with the order patch on these two scenarios and on the 40 shuffled books are queued.
+
+## 2026-12-11 09:52 - 12:13: host-warm order, first version (part M), and why it needs a guard
+
+All on the cand11 image with the development package mounted (`AISC_HOST_WARM=1`, scheduler trace). First version of the rule: a request whose book is in the host store goes right after the GPU-cached ones whenever its book fits into the free blocks beside the reservations in flight.
+
+| run | errors | duration | TTFT mean / max | requests arriving after their book's prefill: median / p90 / max / above 30 s | first request of a book: median / max | above 10 x |
+|---|---|---|---|---|---|---|
+| `c11_S4_k3` (cand11) | 0 | 1662 s | 114 / 935 s | 0.4 / 98 / 434 s, 11 of 43 | 277 / 935 s | 0 |
+| `hw_S4_k3` | 0 | 1662 s | 104 / 920 s | 0.4 / 73 / 146 s, 10 of 43 | 279 / 920 s | 0 |
+| `c11_shuf_k3` (cand11) | 0 | 1663 s | 84 / 711 s | 0.6 / 101 / 142 s, 9 of 43 | 139 / 711 s | 0 |
+| `hw_shuf_k3` | 0 | 1663 s | 76 / 685 s | 0.5 / 65 / 131 s, 7 of 43 | 123 / 685 s | 0 |
+| `shuf40_big_k2` (cand11, store 192 GiB) | 0 | 4261 s | 813 / 2793 s | 577 / 1239 / 2793 s, 146 of 151 | 619 / 2691 s | 104 of 240 |
+| `shuf40_bighw_k2` (same + order patch) | 0 | 4219 s | 438 / 3157 s | 54 / 155 / 1336 s, 104 of 148 | 626 / **3157 s** | 27 of 240 |
+
+- Ten books (store size irrelevant, everything fits in 64 GiB): small gain, no regression, all 50 next / blank answers identical to cand11 in both scenarios. The remaining late revisits are not an ordering problem. Traced in `hw_S4_k3`: `en_sum_next/32/1` (68 blocks) is at the head of the queue on arrival and is refused with 130 blocks free, because the cold prefill in flight still has more than that reserved; it is served 93 s later when that prefill ends. The pool holds about two books, and a cold prefill reserves its whole book.
+- Forty books: with the store alone the revisits wait like cold books (median 577 s); with the order patch the median is 54 s, requests above 10 x drop from 104 to 27, and the run ends 42 s earlier.
+- **But the longest wait grew to 3157 s** (client limit 3600 s). Trace: the 204k-token book `en_sum_blank/56/1` reaches the head of the cold order at 3609 s and then fails 70 allocations over 110 s; two other long books before it failed for 232 s and 72 s. A long cold book needs the pool nearly empty, and the stream of promoted host-warm requests keeps it occupied. Without the patch the same books fail for about 3 s, because everything else waits behind them.
+- Guard added (second version, in the repository's `edf.py`): a host-warm request goes ahead only if the next cold book still fits beside it, or a cold prefill is in flight that will outlast it (at least 8 blocks still reserved for `max_tokens` <= 256, at least 64 for a longer answer). With nothing in flight and a cold book waiting for room, nothing is promoted and the pool drains. `scripts/lab/test_warm.py` (11 cases) passes.
+
+**cand12** built (image `aisc2627:cand12`, sha256:8f10148f..., not pushed) = cand11 + `KV_OFFLOAD_TARGET_GIB=256` (`AISC_STORE_TARGET_DEFAULT=256`) + `AISC_HOST_WARM=1` (`AISC_C12_DEFAULT=1`) with the guard. `shuf40_c12_k2` runs the forty shuffled books on it as built (shm 200g, so the entry point sizes the store itself).
+
+## 2026-12-11 12:13 - 13:40: the guard is too strict (part N), third version of the rule
+
+`shuf40_c12_k2`: cand12 as built (sha256:8f10148f..., guard as above), same forty shuffled books, `--shm-size 200g` (the entry point chose the store size itself: 186 GiB here).
+
+| run | errors | duration | TTFT mean / max | requests arriving after their book's prefill: median / p90 / max / above 30 s | first request of a book: median / max | above 10 x |
+|---|---|---|---|---|---|---|
+| `shuf40_big_k2` (store only) | 0 | 4261 s | 813 / 2793 s | 577 / 1239 / 2793 s, 146 of 151 | 619 / 2691 s | 104 of 240 |
+| `shuf40_bighw_k2` (first version: whatever fits) | 0 | 4219 s | 438 / 3157 s | 54 / 155 / 1336 s, 104 of 148 | 626 / 3157 s | 27 of 240 |
+| `shuf40_c12_k2` (second version: guard) | 0 | 4343 s | 856 / 2922 s | 564 / 1297 / 2922 s, 144 of 150 | 631 / 2798 s | 97 of 240 |
+
+- The guard removes the starvation (longest wait back to 2922 s) and with it the whole gain: about 20 promotions in the run against more than 100 with the first version, revisit median 564 s.
+- Why, from the allocation trace: a waiting request at the head of the queue that fails to allocate is the normal state of this server under load, not an exception. Sum over requests of (last failed allocation - first failed allocation): 3614 s of the 4343 s run here, 1652 s of 4219 s with the first version. The head cold book is waiting for room most of the time, and during exactly that time the guard forbids a host copy ("the next cold book does not fit beside it, nothing in flight"). The first version's gain came from using the free blocks during those waits. The second condition of the guard was also wrong in scale: "at least 64 blocks still reserved" excludes the whole prefill of an average book (70 to 120 blocks in total).
+- Third version (repository `edf.py`, image rebuilt: sha256:475fab11...): a host copy that fits goes ahead unless it takes room the next cold book needs and one of these holds:
+  - the cold book could start right now (it fits and no cold prefill is in flight): the cold book goes first, the host copy follows as soon as the prefill is in flight and room is left;
+  - the cold book has been held at the head, without room and with no prefill running, for its allowance: `AISC_HOST_WARM_HOLD` (0.25) x its own solo prefill time, at least 5 s (about 10 s for a 75k-token book, 50 s for 204k at the local 0.3 s per unit). Then the pool drains for it;
+  - the cold book is at its `AISC_EDF_CAP` start time (arrival + 2700 s - solo time): no hold at all, as without the patch.
+- `scripts/lab/test_warm.py` rewritten for the third version (cases C, E, K, L: allowance of 35 one-second steps for a 150k book, fresh allowance per cold request, cap start time); `test_edf.py` unchanged and passing. `shuf40_c12c_k2` runs the same forty books on the rebuilt image.
+
+## 2026-12-11 13:40 - 12-12 03:50: third and fourth host-warm rule, v0.10.1
+
+| run (cand12 image + development package, forty shuffled books, k=2) | errors | duration | revisits: median / p90 / max | first request of a book: median / max | above 10 x | longest request |
+|---|---|---|---|---|---|---|
+| `shuf40_c12c_k2` (third rule: hold allowance) | 0 | 4291 s | 302 / 1197 / 3227 s | 640 / 2703 s | 56 of 240 | 3227 s |
+| `shuf40_c12d_k2` (same, queue snapshots on) | 0 | 4244 s | 256 / 1048 / 3191 s | 620 / 2641 s | 49 of 240 | 3191 s |
+
+- The middle ground keeps about half the gain, but the longest wait is now the worst of all versions, and it is the same request in all four runs: `en_sum_blank/54/0`, a revisit of the 234k-token book. Queue snapshots (`AISC_EDF_DEBUG=1`, one line every 20 s) show it sitting at the end of the deadline order for about 2700 s while later, smaller cold books with earlier deadlines pass it; by the time its deadline comes, the books in front of it are late as well. It is too large to fit beside anything, so it is never a host-warm candidate itself; every host copy that goes ahead delays the whole cold line and the end of the line pays.
+- Fourth rule (repository `edf.py`, image `aisc2627:cand12` rebuilt, sha256:ef2f2220...): additionally, no host copy goes ahead while any request that stays in the cold order is past its deadline (which includes the cap start time). `test_warm.py` case L. `shuf40_c12e_k2` is running.
+
+**v0.10.1** pushed 2026-12-12 03:49 KST at the user's request ("지금 제일 괜찮은 모델을 제출"): the cand11 image unchanged (same digest as v0.10.0, sha256:955dbb4a...), because cand12 has not been validated. v0.10.0 does not appear on the leaderboard under a name the user recognizes.
