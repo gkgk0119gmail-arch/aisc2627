@@ -52,7 +52,14 @@ export AISC_PRE_CKPT=${AISC_PRE_CKPT:-0}
 # (seen once in ~2400 local requests, reproduced with scripts/lab/keepalive_race.py: 44 / 640 at 5.000 s +- 15 ms,
 # 0 / 640 with this setting). Let the client be the side that closes idle connections.
 export VLLM_HTTP_TIMEOUT_KEEP_ALIVE=${VLLM_HTTP_TIMEOUT_KEEP_ALIVE:-3600}
-if [[ $AISC_MTP == 1 ]]; then KV_DEFAULT=5368709120; else KV_DEFAULT=5905580032; fi
+# GPU KV pool size. Up to v0.10.x a fixed 5.0 GiB (--kv-cache-memory-bytes, sized on the local 3090 with ~0.7 GiB
+# to spare). On the evaluation server that did not fit: v0.10.0 failed at startup with "GPU memory exhausted while
+# allocating the KV cache" (organizers' mail of 2026-12-11). Now vLLM sizes the pool itself from what is free at
+# startup (gpu_memory_utilization below, after its own profile of weights, activations and CUDA graphs on the real
+# card), and max-model-len -1 lets it shorten the context instead of refusing to start if the pool is smaller than
+# one 262144-token request. KV_CACHE_BYTES=<bytes> restores a fixed pool.
+KV_ARGS=()
+if [[ -n "${KV_CACHE_BYTES:-}" ]]; then KV_ARGS=(--kv-cache-memory-bytes "$KV_CACHE_BYTES"); fi
 # Host KV store size (GiB). The store is an mmap in /dev/shm that vLLM pre-faults and pins at start; one 1088-token
 # block is 20.05 MB, so 64 GiB holds about 25 books and the 89 dataset books that fit the context need 200 GiB.
 # KV_OFFLOAD_TARGET_GIB > 64 asks for a larger store where the container allows it: the size becomes
@@ -89,12 +96,12 @@ export KV_OFFLOAD_GIB
 export AISC_HOST_WARM=${AISC_HOST_WARM:-0}
 DEFAULT_ARGS=(
   --language-model-only
-  --max-model-len "${MAX_MODEL_LEN:-262144}"
+  --max-model-len "${MAX_MODEL_LEN:--1}"
   --max-num-batched-tokens 2176
   --max-cudagraph-capture-size 32
   --max-num-seqs 16
   --kv-cache-dtype fp8
-  --kv-cache-memory-bytes "${KV_CACHE_BYTES:-$KV_DEFAULT}"
+  "${KV_ARGS[@]}"
   --kv-offloading-backend native --kv-offloading-size "$KV_OFFLOAD_GIB"
   --cache-aware-admission-window 16 --cache-aware-admission-threshold 0.0
   --prefill-schedule-interval 2
@@ -108,13 +115,17 @@ fi
 if [[ $# -eq 0 ]]; then set -- "${DEFAULT_ARGS[@]}"; fi
 
 # GPU budget: the evaluation caps GPU memory at 24GiB (weights included), regardless of the physical card size.
-# Use min(free now, GPU_BUDGET_GIB) minus a reserve, expressed as a fraction of total for vLLM.
-# (With --kv-cache-memory-bytes the KV pool is fixed and this only matters as a guard.)
+# Use min(free now, GPU_BUDGET_GIB = 23.5: the server process's own CUDA context comes on top) minus a reserve of
+# 0.5 GiB, expressed as a fraction of total for vLLM. vLLM puts the KV pool into what is left of that after its
+# profile and warm-up, and keeps its own allowance for transient activations inside it (0.87 GiB here).
+# Local 3090 (22.65 GiB free at start): MTP off -> 300 blocks, 318k tokens, full 262144 context; with 1 GiB less
+# free -> 224 blocks, max-model-len 236096 (the longest dataset request is 234692 + its answer).
 GPU_UTIL=$(python3 -c "
-import torch, os
+import torch, os, sys
 free, total = torch.cuda.mem_get_info()
-budget = min(free, float(os.environ.get('GPU_BUDGET_GIB', '24')) * 2**30)
-reserve = float(os.environ.get('GPU_RESERVE_GIB', '0.3')) * 2**30
+budget = min(free, float(os.environ.get('GPU_BUDGET_GIB', '23.5')) * 2**30)
+reserve = float(os.environ.get('GPU_RESERVE_GIB', '0.5')) * 2**30
+print(f'[entrypoint] GPU free {free / 2**30:.2f} of {total / 2**30:.2f} GiB at start, budget {budget / 2**30:.2f} GiB', file=sys.stderr)
 print(f'{(budget - reserve) / total:.4f}')")
 echo "[entrypoint] gpu_memory_utilization=$GPU_UTIL AISC_EMBED_UVA=$AISC_EMBED_UVA AISC_FORCE_PSI=$AISC_FORCE_PSI AISC_MTP=$AISC_MTP AISC_SJF=$AISC_SJF/$AISC_SJF_BOOKS ATTN_BF16=$AISC_ATTN_BF16 DCE=$AISC_DCE/$AISC_DCE_L31 TOK_REUSE=$AISC_TOK_REUSE EDF=$AISC_EDF/cap$AISC_EDF_CAP MTP_TAIL=$AISC_DCE_MTP_TAIL PMU=$AISC_PMU FINE_HITS=$AISC_FINE_HITS DETOK_SUFFIX=$AISC_DETOK_SUFFIX PRE_CKPT=$AISC_PRE_CKPT HOST_KV=${KV_OFFLOAD_GIB}GiB HOST_WARM=$AISC_HOST_WARM args: $* ${VLLM_EXTRA_ARGS:-}"
 # shellcheck disable=SC2086

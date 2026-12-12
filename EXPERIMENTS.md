@@ -1305,3 +1305,62 @@ All on the cand11 image with the development package mounted (`AISC_HOST_WARM=1`
 - Fourth rule (repository `edf.py`, image `aisc2627:cand12` rebuilt, sha256:ef2f2220...): additionally, no host copy goes ahead while any request that stays in the cold order is past its deadline (which includes the cap start time). `test_warm.py` case L. `shuf40_c12e_k2` is running.
 
 **v0.10.1** pushed 2026-12-12 03:49 KST at the user's request ("지금 제일 괜찮은 모델을 제출"): the cand11 image unchanged (same digest as v0.10.0, sha256:955dbb4a...), because cand12 has not been validated. v0.10.0 does not appear on the leaderboard under a name the user recognizes.
+
+## 2026-12-12 03:50 - 04:15: v0.10.0 failed on the evaluation server (GPU memory at startup), cand13
+
+Organizers' mail (2026-12-11 03:36 KST, team YunS, v0.10.0): evaluation failed, "실행 중 GPU 메모리 부족": the submission tried to allocate a KV cache larger than the free GPU memory of the evaluation card, the server never started. No score. v0.10.1 (pushed 12-12 03:49, before the mail was read) is the same image and will fail the same way.
+
+Why it passed here: the fixed pool (`--kv-cache-memory-bytes` 5.0 GiB) was sized on the 3090, where 22.48 GiB is free at start and the server peaks at 23096 MiB, i.e. about 0.7 GiB to spare. On the evaluation card either less is free at start or the same configuration needs more (A100: other kernels and workspaces), and 0.7 GiB was not enough. Every image since cand4 had this fixed pool; v0.10.0 was the first one evaluated.
+
+Startup sizing measured on the 3090 with vLLM sizing the pool itself (no `--kv-cache-memory-bytes`, `--max-model-len -1` = shorten the context instead of refusing to start):
+
+| image / setting | free at start | KV pool after warm-up | max-model-len |
+|---|---|---|---|
+| MTP on, reserve 1.0 GiB | 22.63 GiB | 211 blocks, 3.94 GiB | 218688 (the 234k books would be refused) |
+| MTP on, reserve 0.5 GiB | 22.67 GiB | 213 blocks, 3.98 GiB | 220864 |
+| MTP off, reserve 0.5 GiB | 22.65 GiB | 300 blocks, 4.98 GiB | 262144 (318k tokens) |
+| MTP off, reserve 0.5 GiB, 1 GiB held by another process | 21.37 GiB | 224 blocks, 3.72 GiB | 236096 (longest dataset request 234692 + answer) |
+
+vLLM's own sizing is about 1 GiB more conservative than the fixed pool with MTP (it keeps 0.89 GiB for transient activations and sizes after CUDA-graph capture and warm-up); with MTP on it cannot hold the longest books on a 3090-sized budget. MTP off saves 0.52 GiB of non-KV memory and makes a block 17 MiB instead of 19.2 MiB.
+
+**cand13** (image `aisc2627:cand13`, sha256:149d9182...) = cand11 with `AISC_MTP_DEFAULT=0`, no fixed KV pool, `--max-model-len -1`, budget min(free, 23.5 GiB) - 0.5 GiB. The KV pool is now measured on the card it runs on. Validation `val_c13.sh` (S1, segment k=2.2 and S1 with 1 GiB held, S2, S4, both 86-book soaks) started 04:13.
+
+### 2026-12-12 07:00: cand13 validation, first results
+
+- `c13_S1_k3` is invalid: the bench client of the killed cand12 run (`shuf40_c12e_k2`) was still alive and sent ~160 extra
+  requests to port 8000 until 05:10 (server saw 223 completions instead of 61). The EDF gate switched on at once and the
+  208k book waited 2676 s. Re-run queued as `c13_S1_k3b` after the matrix (`val_c13b.sh`, refuses to start if another
+  bench client is alive). Lesson: when killing a run, also kill its `bench_scaled.py`.
+- Clean runs, all 0 errors and no non-200:
+
+| run | req/s | accuracy | TTFT max | worst TTFT ratio (size-aware), > 10 x | TPOT max | vs cand11 |
+|---|---|---|---|---|---|---|
+| `c13_seg_k2.2_occ` (1 GiB hogged, max len 236096) | 0.0446 | 0.8578 | 1170 s | 9.9 x, 0 | 481 ms | - |
+| `c13_S2_k1.5` | 0.0624 | 0.8531 | 305 s | 5.2 x, 0 | 357 ms | c11 0.0602, 6.0 x |
+| `c13_S4_k3` | 0.0361 | 0.8523 | 890 s | 4.4 x, 0 | 389 ms | c11 0.0361, 4.9 x |
+
+- TPOT max roughly doubles without MTP (163-224 ms -> 357-481 ms); worst TPOT/solo stays 4.9-5.4 x.
+
+### 2026-12-12 14:20: cand13 soak results
+
+| run | errors | req/s | accuracy | TTFT mean / max | worst TTFT ratio (size-aware), > 10 x | TPOT max | server peak |
+|---|---|---|---|---|---|---|---|
+| `c13_S1_k3_occ` (1 GiB hogged, max len 236096) | 0 of 60 | 0.0361 | 0.8542 | 27 / 133 s | 3.3 x, 0 | 181 ms | 21029 MiB |
+| `c11_all86_k3` | 0 of 516 | 0.0358 | 0.8413 | 75 / 726 s | 6.8 x, 0 | 194 ms | 23362 MiB |
+| `c13_all86_k3` | 0 of 516 | 0.0358 | 0.8386 | 76 / 842 s | 5.5 x, 0 | 436 ms | 22365 MiB |
+| `c11_all86_k2.2` | 0 of 516 | 0.0472 | 0.8411 | 378 / 2179 s | 11.0 x, 8 | 299 ms | 23364 MiB |
+| `c13_all86_k2.2` | 0 of 516 | 0.0474 | 0.8416 | 356 / 2212 s | 11.7 x, 32 | 383 ms | 22780 MiB |
+
+- No errors anywhere; throughput equal to cand11. Under the k=2.2 overload more requests cross 10 x (32 vs 8):
+  without MTP decode is slower, so the overload backlog is a little worse.
+- Next idea (cand14): turn MTP on at start when the measured budget leaves room for a >= 236k-token pool with MTP
+  (locally free 22.65 GiB would give ~253k), otherwise keep it off.
+
+### 2026-12-13 00:04: cand13 submitted as v0.11.0
+
+- Final check `c13_S1_k3b` (clean re-run): 0 of 60 errors, 0.0361 req/s, accuracy 0.8534, TTFT max 138 s
+  (cand11 147 s), worst ratio 2.6 x, pool 327,945 tokens (free 22.80 GiB at start).
+- All cand13 runs: 0 errors, 0 non-200, max-model-len >= 236096 (with 1 GiB hogged), longest request 2248 s.
+- Pushed `aisc2627:cand13` (image sha256:149d9182...) as `v0.11.0`, manifest digest sha256:eb68745a...,
+  single-platform docker v2 manifest. Build:
+  `docker build -t aisc2627:cand13 --build-arg AISC_MTP_DEFAULT=0 --build-arg AISC_SJF_DEFAULT=1 --build-arg AISC_FAST_DEFAULT=1 --build-arg AISC_C8_DEFAULT=1 --build-arg AISC_PMU_DEFAULT=64 --build-arg AISC_C9_DEFAULT=1 --build-arg AISC_EDF_CAP_DEFAULT=2700 --build-arg AISC_C10_DEFAULT=1 --build-arg AISC_C11_DEFAULT=1 .`
