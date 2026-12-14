@@ -1364,3 +1364,57 @@ vLLM's own sizing is about 1 GiB more conservative than the fixed pool with MTP 
 - Pushed `aisc2627:cand13` (image sha256:149d9182...) as `v0.11.0`, manifest digest sha256:eb68745a...,
   single-platform docker v2 manifest. Build:
   `docker build -t aisc2627:cand13 --build-arg AISC_MTP_DEFAULT=0 --build-arg AISC_SJF_DEFAULT=1 --build-arg AISC_FAST_DEFAULT=1 --build-arg AISC_C8_DEFAULT=1 --build-arg AISC_PMU_DEFAULT=64 --build-arg AISC_C9_DEFAULT=1 --build-arg AISC_EDF_CAP_DEFAULT=2700 --build-arg AISC_C10_DEFAULT=1 --build-arg AISC_C11_DEFAULT=1 .`
+
+### 2026-12-13 00:30 - : cand14 = cand13 + `AISC_MTP=auto` (entrypoint)
+
+Entrypoint: with `AISC_MTP=auto` and usable budget >= `AISC_MTP_TRY_GIB` (22.4), start vLLM with MTP in its own
+session, read "Maximum concurrency for N tokens per request" from its log (engine init, before the API port opens);
+N >= `AISC_MIN_MODEL_LEN` (236096) -> keep it, else stop the session, wait for the GPU memory, start without MTP.
+Startup tests (`start_c14.sh`, results `s14_*`), all reached ready:
+
+| test | path | max-model-len | startup |
+|---|---|---|---|
+| `s14_fallback` (try threshold 0) | MTP tried: N = 219776 < 236096 -> restart without MTP, pool 319k | 262144 | 197 s |
+| `s14_mtpok` (min len 200000) | MTP kept | 227392 | 162 s |
+| `s14_default` | usable 22.28 < 22.4, MTP not tried | 262144 | 141 s |
+| `s14_res0` (reserve 0, usable 22.80) | MTP tried: N = 228480 -> restart without MTP | 262144 | 262 s |
+
+- MTP costs ~1.0 GiB of non-KV memory (free after warm-up 5.98 vs 7.0 GiB at the same start), not 0.5. On the
+  3090 the pool is bounded by physical free memory, so reserve 0 does not help MTP (220 vs 219 blocks).
+- Extrapolated to the eval card (usable 23.0 GiB if free >= 23.5): MTP pool ~4.3 GiB = ~240k tokens vs ~340k
+  without MTP. Whether MTP with the small pool is better is measured next (`val_c14m.sh`: S2 k=1.5 and S1 k=2,
+  MTP on with ~220k pool vs cand13).
+
+## 2026-12-14: v0.11.0 failure reason, cand14 (TPOT guard) rejected, cand15 / cand16
+
+**Organizers' reply on v0.11.0 (16:04 KST):** "제한 시간을 초과하였습니다" - about 2 % of the requests were not finished within the evaluation time limit; of the finished requests about 100 % pass accuracy and about 30 % pass the latency SLO. Score shown: 0.0352 req/s (fits 516 requests and a 4 h limit: 507 / 14400 s). So the server was far behind the offered load on the evaluation machine; it was not a matter of a few TPOT outliers.
+
+**cand14 = cand13 + `AISC_MTP=auto` + TPOT guard (`tpotguard.py`): rejected.**
+- First build crashed the engine (sorting the per-bucket log with a `None` key). Fixed, and the guard now switches itself off on any internal error instead of taking the engine down.
+- Rebuilt guard, MTP off locally: S2 k=1.5 0.0521 req/s, TPOT max 500 ms (cand13 0.0624 / 357 ms); S1 k=2 0.053, TPOT max 460 ms (cand13 0.0541 / 341 ms). The step-time estimate taken from the spacing of `schedule()` calls is wrong (decode "step" 0.6-1.1 s logged, real 60 ms), so the holds land in the wrong places. Guard left in the tree, default off (`AISC_C14_DEFAULT=0`).
+
+**Prefill interval without MTP** (cand13 image, S2 k=1.5): interval 3 gives 0.0632 req/s, TPOT max 299 ms, 2 requests > 250 ms (interval 2: 0.0624, 357 ms, 15 requests). `--long-prefill-token-threshold 1088`: 0.0383 req/s, TPOT max 465 ms - dropped.
+
+**cand15 = cand13 + `AISC_MTP=auto` + interval 3 when MTP is off** (`AISC_PSI_MTP=2`, `AISC_PSI_NOMTP=3`; image sha256:2b6c1fba...):
+
+| run | errors | req/s | TTFT ratio max / > 10 x | TPOT max / > 250 ms |
+|---|---|---|---|---|
+| start, MTP kept (`AISC_MTP_TRY_GIB=0`, min len 100000) | ready 162 s, interval 2 | | | |
+| start, default (3090: MTP off) | ready 142 s, interval 3 | | | |
+| `c15_S2_k1.5` | 0 | 0.0553 (GPU at 615 MHz) | 6.1 / 0 | 307 ms |
+| `c15_all86_k3` | 0 | 0.0357 | 6.1 / 0 | 465 ms / 7 (cand13: 436 ms / 48) |
+
+**Reproducing the evaluation load.** `c15_all86_k1` (all 86 books in book order at the sample client's real 0.1 req/s, 3090): 315 of 516 requests done after 50 min, 17 % of the prompt tokens computed, the rest served from the GPU and host caches; stopped there. A server that slow still follows book order, so book order does not explain a 4 h overrun on an A100. Shuffled order does: on 12-11 `c11_all86_shuf_k3` collapsed with 104 client timeouts because the 64 GiB host store (about 25 books) cannot hold the working set and books are recomputed.
+
+**cand16 = cand15 + host KV store target 256 GiB** (`AISC_STORE_TARGET_DEFAULT=256`; the entry point takes min(target, free /dev/shm - 1, cgroup limit - 48, MemAvailable - 48), never below 64; no host-warm ordering). Local store 193 GiB (`--shm-size 200g`), ready in 182 s (pre-fault 3.4 GiB/s; the store is created after the "Maximum concurrency" line, so the MTP trial does not pay for it twice).
+
+| run (86 books, shuffled, k=3) | finished | client timeouts | > 10 x TTFT | prompt tokens computed |
+|---|---|---|---|---|
+| `c11_all86_shuf_k3` (64 GiB store, 12-11) | no (stopped at 4 h 10 min, 321 done) | 104 (+ 91 cut by the stop) | 268 of 321 | most (host hit rate 5-22 %) |
+| `c16_all86_shuf_k3` (193 GiB store) | yes, 14383 s | **19** | 253 of 516 | 13.3 M of 66.0 M (unique book text: 11.7 M) |
+
+- By arrival order: requests 1-258 carry all 19 timeouts and a median TTFT ratio of 10-27 (the first visit of every book falls into the first 1-2 h, more cold prefill than this throttled 3090 can do; all 19 timeouts are first visits of 208k-255k-token books); requests 345-516: median TTFT 1-27 s, ratio 0.0-0.3, nothing above 10 x. Waiting queue 98 -> 25 -> 0 while the host hit rate went 32 % -> 61 % -> 74 %.
+- `c16_S2_k1.5` (book order): 0 errors, 0.0607 req/s, TTFT ratio max 4.8, TPOT max 284 ms.
+- GPU memory: the shuffled run had a spike to 23229 MiB for the server (steady 22354 MiB), 0.48 GiB above the usable budget. On the evaluation card that would be about 23.5 GiB of the 24 GiB cap, so **cand16b** lowers `GPU_BUDGET_GIB` from 23.5 to 23.2 (image sha256:128bdde5...; identical on the 3090, where free memory is 22.7 GiB). `c16b_S2_k1.5`: 0 errors, 0.0602 req/s, TTFT ratio max 4.9, TPOT max 279 ms, ready 182 s.
+
+**v0.12.0 = cand16b, pushed 2026-12-14 23:04 KST** (image sha256:128bdde5..., manifest digest sha256:551b6b45..., single-platform docker v2). Submitted with 19 client timeouts in the local shuffled 86-book run on record (all first visits of the longest books on the throttled 3090); book-order runs have 0 errors. `c16b_all86_k3` (book-order soak of the pushed image) was still running at push time.

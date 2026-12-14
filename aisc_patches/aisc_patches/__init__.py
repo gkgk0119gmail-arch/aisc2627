@@ -205,6 +205,9 @@ def register():
     if os.environ.get("AISC_FORCE_PSI") == "1":
         _force_psi()
         _log("patch enabled: AISC_FORCE_PSI")
+    if os.environ.get("AISC_TPOT_GUARD") == "1":  # scheduling only: hold prefill while a decoding request's TPOT has no room
+        from . import tpotguard
+        tpotguard.enable(_log)
     if os.environ.get("AISC_SJF") == "1" and os.environ.get("AISC_EDF") == "1":  # experimental: deadline order
         from . import edf
         edf.enable(_log)

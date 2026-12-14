@@ -34,4 +34,7 @@ ENV KV_OFFLOAD_TARGET_GIB=${AISC_STORE_TARGET_DEFAULT}
 # cand12: admit requests whose book is in the host store ahead of cold books when it fits (AISC_C12_DEFAULT=1)
 ARG AISC_C12_DEFAULT=0
 ENV AISC_HOST_WARM=${AISC_C12_DEFAULT}
+# cand14: per-request TPOT budget in the scheduler (AISC_C14_DEFAULT=1)
+ARG AISC_C14_DEFAULT=0
+ENV AISC_TPOT_GUARD=${AISC_C14_DEFAULT}
 ENTRYPOINT ["/opt/submission/entrypoint.sh"]
