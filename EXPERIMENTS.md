@@ -1418,3 +1418,20 @@ Startup tests (`start_c14.sh`, results `s14_*`), all reached ready:
 - GPU memory: the shuffled run had a spike to 23229 MiB for the server (steady 22354 MiB), 0.48 GiB above the usable budget. On the evaluation card that would be about 23.5 GiB of the 24 GiB cap, so **cand16b** lowers `GPU_BUDGET_GIB` from 23.5 to 23.2 (image sha256:128bdde5...; identical on the 3090, where free memory is 22.7 GiB). `c16b_S2_k1.5`: 0 errors, 0.0602 req/s, TTFT ratio max 4.9, TPOT max 279 ms, ready 182 s.
 
 **v0.12.0 = cand16b, pushed 2026-12-14 23:04 KST** (image sha256:128bdde5..., manifest digest sha256:551b6b45..., single-platform docker v2). Submitted with 19 client timeouts in the local shuffled 86-book run on record (all first visits of the longest books on the throttled 3090); book-order runs have 0 errors. `c16b_all86_k3` (book-order soak of the pushed image) was still running at push time.
+
+## 2026-12-15: v0.12.0 result, cand18 = v0.12.1
+
+**v0.12.0 result (mail 00:25 KST, about 1.5 h after the push): failed on per-request accuracy.** 0.0443 req/s, every request completed without errors (the time-limit failure of v0.11.0 is gone), but about 8 % of the requests were below the per-request floor (score >= 0.6 x reference); mean accuracy "close to" the criterion; latency not named as a failure.
+
+Diagnosis: `AISC_MIN_MODEL_LEN` was 236096 because I had the longest dataset request down as 234692 tokens. The local 86 books go up to **255371** tokens (book 8; 24 requests are above 236096: books 2, 40, 139, 8). On the evaluation card `AISC_MTP=auto` kept MTP with a context shorter than 262144, so vLLM refused the longest books ("This model's maximum context length is ...", HTTP 400) and they scored 0. 8 % of 516 is about 42 requests = 7 books. The 3090 never takes the MTP path under load (usable 22.2 GiB < 22.4), so no local run could show it. Rule from now on: the server always offers the full 262144-token context.
+
+`c16b_all86_k3` (pushed v0.12.0 image, book order, MTP off locally): 0 errors, 0.0357 req/s, TTFT ratio max 5.9 / none above 10 x, TPOT max 258 ms / 1 above 250 ms (cand13: 436 ms / 48), accuracy 0.8366.
+
+**cand18 = cand16b with MTP off** (`AISC_MTP_DEFAULT=0`; image sha256:c3757223...; entry point default `AISC_MIN_MODEL_LEN` is now 262144 for the auto mode). Same path as every local cand15 / cand16 run.
+
+| run | errors / non-200 | max-model-len | req/s | TTFT ratio max | TPOT max |
+|---|---|---|---|---|---|
+| `c18_long4_k3` (books 8, 40, 139, 2: 24 requests of 241k-255k tokens) | 0 / 0 | 262144 | 0.0213 | 2.8 | 154 ms |
+| `c18_S2_k1.5` | 0 / 0 | 262144 | 0.0596 | 5.2 | 324 ms |
+
+**v0.12.1 = cand18, pushed 2026-12-15 03:07 KST** (manifest digest sha256:e33ebf4e..., single-platform docker v2).

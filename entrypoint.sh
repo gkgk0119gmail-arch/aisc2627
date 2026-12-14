@@ -125,7 +125,9 @@ fi
 # AISC_MTP=auto (only with the default arguments): the MTP head costs ~0.5 GiB of non-KV GPU memory plus larger
 # KV blocks, so with MTP the pool holds fewer tokens. Try MTP when the usable budget is >= AISC_MTP_TRY_GIB; vLLM
 # then reports the context it can serve ("Maximum concurrency for N tokens per request", logged during engine init,
-# before the API port opens). If N < AISC_MIN_MODEL_LEN (the longest dataset request is 234692 tokens + its answer)
+# before the API port opens). If N < AISC_MIN_MODEL_LEN (262144, the full context: v0.12.0 kept MTP with a
+# shorter context on the evaluation card and about 8 % of the requests - the longest books, up to 255371 tokens
+# in the local 86 books, not 234692 as assumed before - were refused and scored 0)
 # or the MTP engine fails to start, stop it and start without MTP. Local 3090: usable ~22.2 GiB -> MTP not tried;
 # MTP there would give N = 220864.
 MTP_AUTO=0
@@ -157,7 +159,7 @@ serve() {
     "$@" ${VLLM_EXTRA_ARGS:-}
 }
 if [[ $MTP_AUTO == 1 ]]; then
-  MIN_LEN=${AISC_MIN_MODEL_LEN:-236096}
+  MIN_LEN=${AISC_MIN_MODEL_LEN:-262144}
   if python3 -c "import sys; sys.exit(0 if $USABLE_GIB >= float('${AISC_MTP_TRY_GIB:-22.4}') else 1)"; then
     echo "[entrypoint] MTP auto: usable ${USABLE_GIB} GiB >= ${AISC_MTP_TRY_GIB:-22.4}, trying MTP (needs max-model-len >= $MIN_LEN)"
     TRY_LOG=$(mktemp /tmp/aisc_mtp_try.XXXXXX)
