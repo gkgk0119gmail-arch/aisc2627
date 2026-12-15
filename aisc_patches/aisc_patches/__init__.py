@@ -73,8 +73,8 @@ def _embed_uva():
             cpu.copy_(p.data)
             p.data = get_accelerator_view_from_cpu_tensor(cpu)
             p._vllm_is_uva_offloaded = True
-            _log("%s %s moved to pinned host memory (UVA view), %.2f GiB", name, tuple(p.shape),
-                 cpu.numel() * cpu.element_size() / 2**30)
+            _log("%s %s moved to pinned host memory (UVA view), %.2f GiB at %#x", name, tuple(p.shape),
+                 cpu.numel() * cpu.element_size() / 2**30, cpu.data_ptr())
         torch.cuda.empty_cache()
         return model
 
@@ -194,11 +194,495 @@ def _force_psi():
     Scheduler.schedule = schedule
 
 
+def _xfer_check():
+    """AISC_XFER_CHECK (diagnostic, default off): validate the copy descriptors of every KV offload transfer.
+
+    Xid 31 on the shuffled 40-book run (2026-12-15, three times in 17-46 min): a compute-engine fault at a HOST
+    virtual address that is not mapped on the GPU (one address lay 18.5 GiB past the end of the offload region,
+    inside a glibc arena). The offload copies are the code that hands host addresses to the GPU, so check each
+    descriptor against the registered host region before it is submitted and log anything outside it.
+    AISC_XFER_CHECK=2 additionally fails the transfer instead of submitting it.
+    """
+    import numpy as np
+    import vllm.v1.kv_offload.cpu.gpu_worker as gw
+
+    mode = int(os.environ.get("AISC_XFER_CHECK", "0"))
+    stream_order = os.environ.get("AISC_XFER_STREAM_ORDER", "0") == "1"
+    xfer_mode = os.environ.get("AISC_XFER_MODE", "batch")     # batch (upstream) | loop (one cudaMemcpyAsync per op)
+    memcpy_async = None
+    if xfer_mode == "loop":
+        import ctypes
+        import torch
+        from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
+        memcpy_async = CudaRTLibrary().lib.cudaMemcpyAsync
+        memcpy_async.restype = ctypes.c_int
+        memcpy_async.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_void_p]
+    H = gw.SingleDirectionOffloadingHandler
+    orig_init = H.__init__
+
+    def __init__(self, *a, **k):
+        orig_init(self, *a, **k)
+        try:
+            lo = min(t.data_ptr() for t in self.cpu_tensors)
+            hi = max(t.data_ptr() + (t.shape[0] - 1) * t.stride(0) + t.shape[1] for t in self.cpu_tensors)
+        except Exception as e:
+            _log("xfer_check: no host range (%r)", e)
+            return
+        name = "GPU->CPU" if self.gpu_to_cpu else "CPU->GPU"
+        inner = self._swap_blocks_batch
+        st = {"n": 0, "ops": 0, "bad": 0, "glo": None, "ghi": None}
+        _log("xfer_check: %s host region [%#x, %#x) %.2f GiB, fn=%s, mode=%s", name, lo, hi, (hi - lo) / 2**30,
+             getattr(inner, "__name__", inner), xfer_mode)
+
+        def checked(src, dst, sizes, **kw):
+            if stream_order:
+                kw["is_src_access_order_any"] = False
+            try:
+                s = src.numpy().astype(np.uint64); d = dst.numpy().astype(np.uint64)
+                z = sizes.numpy().astype(np.uint64)
+                host, gpu = (d, s) if self.gpu_to_cpu else (s, d)
+                bad = (host < lo) | (host + z > hi) | (z == 0) | (z > (1 << 31))
+                g0, g1 = int(gpu.min()), int((gpu + z).max())
+                # device pointers never fall inside the host region; remember the range seen so far
+                bad |= (gpu + z > lo) & (gpu < hi)
+                if st["glo"] is not None and (g0 < st["glo"] - (64 << 30) or g1 > st["ghi"] + (64 << 30)):
+                    _log("xfer_check: %s device range jumped: [%#x, %#x) vs seen [%#x, %#x)", name, g0, g1,
+                         st["glo"], st["ghi"])
+                st["glo"] = g0 if st["glo"] is None else min(st["glo"], g0)
+                st["ghi"] = g1 if st["ghi"] is None else max(st["ghi"], g1)
+                st["n"] += 1; st["ops"] += len(z)
+                if st["n"] in (1, 10, 100) or st["n"] % 2000 == 0:
+                    _log("xfer_check: %s transfers=%d ops=%d bad=%d device [%#x, %#x)", name, st["n"], st["ops"],
+                         st["bad"], st["glo"], st["ghi"])
+                if bad.any():
+                    st["bad"] += 1
+                    i = np.flatnonzero(bad)[:8]
+                    _log("xfer_check: %s BAD DESCRIPTORS %d of %d: idx=%s host=%s gpu=%s size=%s", name,
+                         int(bad.sum()), len(z), i.tolist(), [hex(int(x)) for x in host[i]],
+                         [hex(int(x)) for x in gpu[i]], z[i].tolist())
+                    if mode >= 2:
+                        raise RuntimeError("AISC_XFER_CHECK: descriptor outside the offload region")
+            except RuntimeError:
+                raise
+            except Exception as e:
+                _log("xfer_check: check failed (%r)", e)
+            if memcpy_async is None:
+                return inner(src, dst, sizes, **kw)
+            h = torch.cuda.current_stream().cuda_stream
+            for a, b, n in zip(src.tolist(), dst.tolist(), sizes.tolist()):
+                rc = memcpy_async(b, a, n, 4, h)                 # 4 = cudaMemcpyDefault (direction from UVA)
+                if rc:
+                    raise RuntimeError("cudaMemcpyAsync failed with code %d" % rc)
+
+        self._swap_blocks_batch = checked
+
+    H.__init__ = __init__
+
+
+def _slot_guard():
+    """AISC_SLOT_GUARD (diagnostic, default off; the hypothesis below was NOT confirmed: d6 crashed with 0 early
+    reuses detected): never rewrite a host staging buffer that a queued GPU kernel has not read yet.
+
+    The model runner hands its per-step metadata to the GPU through pinned host buffers that kernels read in place
+    (UVA): `UvaBufferPool` keeps max(2, max_concurrent_batches) = 2 buffers per tensor and alternates between them,
+    relying on "a buffer's GPU readers have retired before it is reused". That holds while every step runs the model
+    (at most two steps are in flight), but a step with no scheduled tokens returns right after launching its staged
+    writes (`execute_model`: total_num_scheduled_tokens == 0 -> `kv_connector.no_forward`), without waiting for the
+    GPU. Several such steps during one long forward pass (requests waiting for a host->GPU KV load, new arrivals)
+    cycle through both buffers while the write kernels of the earlier ones are still queued behind that forward
+    pass; those kernels then read indices that belong to a later write or to a reallocated buffer and write through
+    them into `all_token_ids`, which lives in host memory. Seen as Xid 31 (MMU fault, compute engine, read or write
+    at host address = token table + garbage row * 1 MiB + position * 4) / "CUDA error: an illegal memory access" on
+    the shuffled 40-book run at 4x arrival rate, 6 times out of 6 within 17-46 min; never with
+    CUDA_LAUNCH_BLOCKING=1 (98 min).
+
+    Guard: an event is recorded on the compute stream at the start of every step. Everything launched during step
+    k is complete once the event of step k+1 has completed, so step k+2 (the first one that reuses step k's
+    buffers) waits for that event before touching anything. In the normal two-steps-in-flight pipeline the event
+    has long completed and the wait costs a query; it only blocks in the situation above, where the GPU is busy
+    anyway. AISC_SLOT_GUARD=detect only counts the cases (no wait).
+    """
+    import time
+    import torch
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    mode = os.environ.get("AISC_SLOT_GUARD", "0")
+    orig = GPUModelRunner.execute_model
+    st = {"prev": None, "cur": None, "steps": 0, "hazards": 0, "wait": 0.0, "max": 0.0, "broken": False, "t": 0.0,
+          "zero": 0}
+
+    def execute_model(self, scheduler_output, *args, **kwargs):
+        if st["broken"] or kwargs.get("dummy_run") or (len(args) > 1 and args[1]):
+            return orig(self, scheduler_output, *args, **kwargs)
+        try:
+            st["steps"] += 1
+            if scheduler_output.total_num_scheduled_tokens == 0:
+                st["zero"] += 1
+            ev = st["cur"]                    # recorded at the start of the previous step
+            if ev is not None and not ev.query():
+                st["hazards"] += 1
+                if mode != "detect":
+                    t0 = time.perf_counter()
+                    ev.synchronize()
+                    dt = time.perf_counter() - t0
+                    st["wait"] += dt
+                    st["max"] = max(st["max"], dt)
+                now = time.monotonic()
+                if st["hazards"] in (1, 10, 100) or now - st["t"] > 600:
+                    st["t"] = now
+                    _log("slot_guard: %d of %d steps (%d without tokens) would have reused a staging buffer early; "
+                         "waited %.2f s in total, max %.3f s", st["hazards"], st["steps"], st["zero"], st["wait"],
+                         st["max"])
+            nxt = st["prev"] if st["prev"] is not None else torch.cuda.Event()
+            st["prev"] = ev
+            nxt.record()
+            st["cur"] = nxt
+        except Exception as e:  # noqa: BLE001
+            st["broken"] = True
+            _log("slot_guard: disabled after error %r", e)
+        return orig(self, scheduler_output, *args, **kwargs)
+
+    GPUModelRunner.execute_model = execute_model
+
+
+def _cow_diag():
+    """AISC_COW_DIAG (diagnostic, default off): log every copy-on-write KV block copy and the geometry of the
+    tensors it runs over; AISC_COW_DIAG=sync also synchronizes the device before and after the copy."""
+    import torch
+    import vllm.v1.worker.gpu.model_runner as mr
+
+    mode = os.environ.get("AISC_COW_DIAG", "0")
+    orig = mr.copy_kv_cache_blocks_inplace
+    st = {"n": 0}
+
+    def copy_kv_cache_blocks_inplace(kv_caches, num_blocks, kv_cache_block_copies):
+        if not kv_cache_block_copies:
+            return orig(kv_caches, num_blocks, kv_cache_block_copies)
+        kv_caches = list(kv_caches)
+        st["n"] += 1
+        try:
+            _log("cow: call #%d copies=%s num_blocks=%d caches=%d", st["n"], list(kv_cache_block_copies), num_blocks,
+                 len(kv_caches))
+            if st["n"] == 1:
+                seen = set()
+                for i, c in enumerate(kv_caches):
+                    stg = c.untyped_storage()
+                    kpb = c.shape[0] // num_blocks
+                    stride = c.stride(0) * c.element_size() * kpb
+                    key = (c.data_ptr(), tuple(c.shape), tuple(c.stride()))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    _log("cow:   cache %d dev=%s shape=%s stride=%s el=%d ptr=%#x storage=[%#x,+%d] off=%d rem=%d "
+                         "block_stride=%d whole_storage=%s", i, c.device, tuple(c.shape), tuple(c.stride()),
+                         c.element_size(), c.data_ptr(), stg.data_ptr(), stg.nbytes(), c.storage_offset(),
+                         c.shape[0] % num_blocks, stride, stg.nbytes() == num_blocks * stride)
+        except Exception as e:  # noqa: BLE001
+            _log("cow: diag failed %r", e)
+        if mode == "sync":
+            torch.cuda.synchronize()
+        r = orig(kv_caches, num_blocks, kv_cache_block_copies)
+        if mode == "sync":
+            torch.cuda.synchronize()
+            _log("cow: call #%d done", st["n"])
+        return r
+
+    mr.copy_kv_cache_blocks_inplace = copy_kv_cache_blocks_inplace
+
+    # one line per step that adds a request or copies blocks: who is new, who is cached, with which blocks
+    orig_exec = mr.GPUModelRunner.execute_model
+    tr = {"step": 0, "mem": None}
+
+    def execute_model(self, scheduler_output, *args, **kwargs):
+        try:
+            if not (kwargs.get("dummy_run") or (len(args) > 1 and args[1])):
+                tr["step"] += 1
+                so = scheduler_output
+                # allocator activity at device level (cudaMalloc / cudaFree / out-of-memory retries): CPU-side counters
+                ms = torch.cuda.memory_stats()
+                key = (ms.get("num_alloc_retries", 0), ms.get("num_ooms", 0), ms.get("num_device_alloc", 0),
+                       ms.get("num_device_free", 0))
+                if key != tr["mem"]:
+                    _log("mem: step %d retries=%d ooms=%d device_alloc=%d device_free=%d reserved=%d MiB "
+                         "allocated=%d MiB peak=%d MiB (was %s)", tr["step"], *key,
+                         ms.get("reserved_bytes.all.current", 0) >> 20, ms.get("allocated_bytes.all.current", 0) >> 20,
+                         ms.get("allocated_bytes.all.peak", 0) >> 20, tr["mem"])
+                    tr["mem"] = key
+                if so.scheduled_new_reqs or so.kv_cache_block_copies:
+                    sched = so.num_scheduled_tokens
+                    new = [(r.req_id[-8:], r.num_computed_tokens, r.prompt_len, sched.get(r.req_id),
+                            [(len(g), g[-2:]) for g in r.block_ids]) for r in so.scheduled_new_reqs]
+                    c = so.scheduled_cached_reqs
+                    cached = [(i[-8:], n, sched.get(i), b) for i, n, b in
+                              zip(c.req_ids, c.num_computed_tokens, c.new_block_ids)]
+                    _log("trace: step %d new=%s cached=%s copies=%s zero=%s", tr["step"], new, cached,
+                         [tuple(x) for x in (so.kv_cache_block_copies or ())],
+                         getattr(so, "new_block_ids_to_zero", None))
+        except Exception as e:  # noqa: BLE001
+            _log("trace: failed %r", e)
+        return orig_exec(self, scheduler_output, *args, **kwargs)
+
+    mr.GPUModelRunner.execute_model = execute_model
+
+    if mode != "phase":
+        return
+    # AISC_COW_DIAG=phase: in a step that copies blocks (and the one after it) synchronize after every phase and
+    # after every module of the forward pass, so the asynchronous fault is raised where it happens.
+    # AISC_PHASE_MASK selects the synchronization points (bisect): 1 step start, 2 before update_requests,
+    # 4 after update_requests (+ state readback), 8 input preparation, 16 every module, 32 post_update / step end.
+    # AISC_PHASE_NEXT=0 limits it to the copy step itself.
+    mask = int(os.environ.get("AISC_PHASE_MASK", "63"))
+    span = 2 if os.environ.get("AISC_PHASE_NEXT", "1") == "1" else 1
+    hot = {"on": False, "left": 0, "mods": 0}
+    inner_exec = mr.GPUModelRunner.execute_model
+    _log("phase: mask=%d span=%d", mask, span)
+
+    def sync(tag, bit):
+        if mask & bit:
+            torch.cuda.synchronize()
+            _log("phase: %s ok", tag)
+        else:
+            _log("phase: %s (no sync)", tag)
+
+    def execute_model_hot(self, scheduler_output, *args, **kwargs):
+        dummy = kwargs.get("dummy_run") or (len(args) > 1 and args[1])
+        if not dummy:
+            if scheduler_output.kv_cache_block_copies:
+                hot["left"] = span
+            hot["on"] = hot["left"] > 0
+            if hot["on"]:
+                hot["left"] -= 1
+                hot["mods"] = 0
+                sync("step %d start (copies=%d, tokens=%s)" % (tr["step"] + 1, len(scheduler_output.kv_cache_block_copies or ()),
+                                                              dict(scheduler_output.num_scheduled_tokens)), 1)
+        try:
+            r = inner_exec(self, scheduler_output, *args, **kwargs)
+            if hot["on"] and not dummy:
+                sync("execute_model end (%d module syncs)" % hot["mods"], 32)
+            return r
+        finally:
+            if not dummy:
+                hot["on"] = False
+
+    mr.GPUModelRunner.execute_model = execute_model_hot
+
+    orig_upd = mr.GPUModelRunner.update_requests
+
+    def update_requests(self, scheduler_output):
+        if hot["on"]:
+            sync("before update_requests (add_requests, staged writes done)", 2)
+        r = orig_upd(self, scheduler_output)
+        if hot["on"]:
+            sync("update_requests (zeroing, copies)", 4)
+        if hot["on"] and mask & 4:
+            try:
+                rs = self.req_states
+                g = rs.num_computed_tokens.gpu.cpu().numpy()
+                tl_ = rs.total_len.gpu.cpu().numpy()
+                rows = []
+                for rid in scheduler_output.num_scheduled_tokens:
+                    i = rs.req_id_to_index.get(rid)
+                    if i is not None:
+                        rows.append((rid[-8:], i, int(rs.num_computed_tokens_np[i]), int(g[i]), int(tl_[i]),
+                                     int(rs.prefill_len.np[i]), int(rs.prompt_len.np[i])))
+                _log("phase: state (id, idx, nct_cpu, nct_gpu, total_len_gpu, prefill_len, prompt_len) = %s", rows)
+            except Exception as e:  # noqa: BLE001
+                _log("phase: state readback failed %r", e)
+        return r
+
+    mr.GPUModelRunner.update_requests = update_requests
+
+    for name in ("prepare_prefill_inputs", "prepare_pos_seq_lens", "post_update", "post_update_num_computed_tokens"):
+        f = getattr(mr, name, None)
+        if f is None:
+            continue
+
+        def wrap(f=f, name=name):
+            def g(*a, **k):
+                r = f(*a, **k)
+                if hot["on"]:
+                    sync(name, 8 if name.startswith("prepare") else 32)
+                return r
+            return g
+        setattr(mr, name, wrap())
+
+    def hook(module, args, output):
+        if hot["on"] and mask & 16:
+            hot["mods"] += 1
+            try:
+                torch.cuda.synchronize()
+            except Exception:
+                _log("phase: FAULT surfaced after module %s (#%d in this step)", type(module).__name__, hot["mods"])
+                raise
+
+    torch.nn.modules.module.register_module_forward_hook(hook)
+
+
+def _ec_sync():
+    """AISC_EC_SYNC=log|1: vLLM returns cached device memory to the driver at run time (`empty_cache()` when the
+    scratch workspace has to grow, when an extensible tensor cannot get a new chunk, ...) without waiting for the
+    GPU, although kernels that were launched on the memory being returned can still be queued. `log` reports every
+    call with its caller; `1` also synchronizes the device first, so nothing is in flight when memory is unmapped."""
+    import sys
+
+    import torch
+
+    mode = os.environ.get("AISC_EC_SYNC", "1")
+    st = {"n": 0}
+
+    def wrap(orig, name):
+        def empty_cache(*a, **k):
+            live = torch.cuda.is_initialized()
+            st["n"] += 1
+            if live and (st["n"] <= 300 or st["n"] % 100 == 0):
+                try:
+                    fr = sys._getframe(1)
+                    who = "%s:%d:%s" % (os.path.basename(fr.f_code.co_filename), fr.f_lineno, fr.f_code.co_name)
+                    ms = torch.cuda.memory_stats()
+                    _log("empty_cache #%d via %s from %s (sync=%s) reserved=%d MiB allocated=%d MiB device_free=%d",
+                         st["n"], name, who, mode == "1", ms.get("reserved_bytes.all.current", 0) >> 20,
+                         ms.get("allocated_bytes.all.current", 0) >> 20, ms.get("num_device_free", 0))
+                except Exception as e:  # noqa: BLE001
+                    _log("empty_cache: log failed %r", e)
+            if live and mode == "1":
+                torch.cuda.synchronize()
+            return orig(*a, **k)
+        return empty_cache
+
+    torch.accelerator.empty_cache = wrap(torch.accelerator.empty_cache, "accelerator")
+    torch.cuda.empty_cache = wrap(torch.cuda.empty_cache, "cuda")
+
+
+def _uva_slots(n):
+    """AISC_UVA_SLOTS=N (experiment): give every `UvaBufferPool` N pinned staging buffers instead of
+    max(2, max_concurrent_batches) = 2, so a buffer is not rewritten until N later uses of its pool. Tests the
+    "staging buffer rewritten before its queued GPU reader ran" family as a whole (within a step as well as across
+    steps, including reallocation on growth)."""
+    import vllm.v1.worker.gpu.buffer_utils as bu
+
+    orig = bu.UvaBufferPool.__init__
+    st = {"pools": 0}
+
+    def __init__(self, size, dtype, max_concurrency=None):
+        if max_concurrency is None:
+            max_concurrency = bu._DEFAULT_MAX_CONCURRENCY
+        orig(self, size, dtype, max(max_concurrency, n))
+        st["pools"] += 1
+        if st["pools"] in (1, 10, 50, 100):
+            _log("uva_slots: %d pools created with %d buffers each (latest size=%s dtype=%s)", st["pools"],
+                 self.max_concurrency, size, dtype)
+
+    bu.UvaBufferPool.__init__ = __init__
+
+
+def _nct_sync():
+    """AISC_NCT_SYNC (diagnostic/experimental, default off): detect a running request whose num_computed_tokens
+    the scheduler changed by anything other than "+ tokens scheduled last time".
+
+    The model runner keeps num_computed_tokens twice: a numpy copy that `update_requests` overwrites from the
+    scheduler every step, and a GPU tensor that is written only when the request is added and then advanced by the
+    GPU itself (`post_update_num_computed_tokens`). The kernels that build the step's inputs (token ids read from
+    the host-resident `all_token_ids`, positions) use the GPU tensor. If the two ever disagree for a request, the
+    kernels read/write that request's rows at the wrong offsets. AISC_NCT_SYNC=1 logs every disagreement visible
+    on the CPU side; AISC_NCT_SYNC=fix also re-stages the scheduler's value to the GPU tensor.
+    """
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    mode = os.environ.get("AISC_NCT_SYNC", "0")
+    orig_update = GPUModelRunner.update_requests
+    st = {"last": {}, "n": 0, "steps": 0, "broken": False}
+
+    def update_requests(self, scheduler_output):
+        if st["broken"]:
+            return orig_update(self, scheduler_output)
+        fix = []
+        try:
+            st["steps"] += 1
+            reqs = scheduler_output.scheduled_cached_reqs
+            np_ = self.req_states.num_computed_tokens_np
+            last = st["last"]
+            for req_id, nct in zip(reqs.req_ids, reqs.num_computed_tokens):
+                idx = self.req_states.req_id_to_index.get(req_id)
+                if idx is None:
+                    _log("nct: cached request %s is unknown to the runner (nct=%d)", req_id, nct)
+                    continue
+                exp = int(np_[idx]) + last.get(req_id, 0)
+                if nct != exp:
+                    st["n"] += 1
+                    fix.append((idx, nct))
+                    if st["n"] <= 50 or st["n"] % 100 == 0:
+                        _log("nct: #%d step %d request %s idx %d: scheduler says %d, runner expected %d (had %d + %d "
+                             "scheduled last); now scheduled %s; copies=%s", st["n"], st["steps"], req_id, idx, nct,
+                             exp, int(np_[idx]), last.get(req_id, 0),
+                             scheduler_output.num_scheduled_tokens.get(req_id),
+                             len(scheduler_output.kv_cache_block_copies or ()))
+            nxt = {}
+            for req_id, n in scheduler_output.num_scheduled_tokens.items():
+                nxt[req_id] = n
+            for req_id in last:
+                if req_id not in nxt and req_id in self.req_states.req_id_to_index:
+                    nxt[req_id] = 0          # still alive, not scheduled this step
+            st["last"] = nxt
+        except Exception as e:  # noqa: BLE001
+            st["broken"] = True
+            _log("nct: disabled after error %r", e)
+        r = orig_update(self, scheduler_output)
+        if fix and mode == "fix" and not st["broken"]:
+            try:
+                t = self.req_states.num_computed_tokens
+                for idx, nct in fix:
+                    t.stage_write_elem(idx, nct)
+                t.apply_write()
+            except Exception as e:  # noqa: BLE001
+                st["broken"] = True
+                _log("nct: fix failed %r", e)
+        return r
+
+    GPUModelRunner.update_requests = update_requests
+
+
 def register():
     global _done
     if _done:
         return
     _done = True
+    if int(os.environ.get("AISC_UVA_SLOTS", "0")) > 2:
+        try:
+            _uva_slots(int(os.environ["AISC_UVA_SLOTS"]))
+            _log("patch enabled: AISC_UVA_SLOTS=%s", os.environ["AISC_UVA_SLOTS"])
+        except Exception as e:
+            _log("AISC_UVA_SLOTS not applied: %r", e)
+    if os.environ.get("AISC_NCT_SYNC", "0") != "0":
+        try:
+            _nct_sync()
+            _log("patch enabled: AISC_NCT_SYNC=%s", os.environ.get("AISC_NCT_SYNC"))
+        except Exception as e:
+            _log("AISC_NCT_SYNC not applied: %r", e)
+    if os.environ.get("AISC_COW_DIAG", "0") != "0":
+        try:
+            _cow_diag()
+            _log("patch enabled: AISC_COW_DIAG=%s", os.environ.get("AISC_COW_DIAG"))
+        except Exception as e:
+            _log("AISC_COW_DIAG not applied: %r", e)
+    if os.environ.get("AISC_EC_SYNC", "0") != "0":
+        try:
+            _ec_sync()
+            _log("patch enabled: AISC_EC_SYNC=%s", os.environ.get("AISC_EC_SYNC"))
+        except Exception as e:
+            _log("AISC_EC_SYNC not applied: %r", e)
+    if os.environ.get("AISC_SLOT_GUARD", "0") != "0":
+        try:
+            _slot_guard()
+            _log("patch enabled: AISC_SLOT_GUARD=%s", os.environ.get("AISC_SLOT_GUARD", "1"))
+        except Exception as e:
+            _log("AISC_SLOT_GUARD not applied: %r", e)
+    if (os.environ.get("AISC_XFER_CHECK", "0") != "0" or os.environ.get("AISC_XFER_STREAM_ORDER", "0") == "1"
+            or os.environ.get("AISC_XFER_MODE", "batch") != "batch"):
+        try:
+            _xfer_check()
+            _log("patch enabled: AISC_XFER_CHECK")
+        except Exception as e:
+            _log("AISC_XFER_CHECK not applied: %r", e)
     if os.environ.get("AISC_EMBED_UVA") == "1":
         _embed_uva()
         _log("patch enabled: AISC_EMBED_UVA")
@@ -228,6 +712,9 @@ def register():
     if os.environ.get("AISC_DETOK_SUFFIX") == "1":  # exact: prime the streaming detokenizer with the prompt tail only
         from . import detokprime
         detokprime.enable(_log)
+    if int(os.environ.get("AISC_FIRST_CHUNK", "0") or 0) > 1:  # first K tokens in one chunk (allowed by the organizers)
+        from . import firstchunk
+        firstchunk.enable(_log)
     if os.environ.get("AISC_TOK_REUSE") == "1":
         from . import tokreuse
         tokreuse.enable()

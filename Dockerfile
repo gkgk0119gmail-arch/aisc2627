@@ -28,12 +28,21 @@ ENV AISC_DETOK_SUFFIX=${AISC_C10_DEFAULT}
 # cand11: extra recurrent-state checkpoint for siblings (AISC_C11_DEFAULT=1)
 ARG AISC_C11_DEFAULT=0
 ENV AISC_PRE_CKPT=${AISC_C11_DEFAULT}
+# cand31: first K generated tokens in one SSE chunk (AISC_FIRST_CHUNK_DEFAULT=8)
+ARG AISC_FIRST_CHUNK_DEFAULT=0
+ENV AISC_FIRST_CHUNK=${AISC_FIRST_CHUNK_DEFAULT}
 # cand12: larger host KV store where the container allows it (AISC_STORE_TARGET_DEFAULT=256; 64 = as before)
 ARG AISC_STORE_TARGET_DEFAULT=64
 ENV KV_OFFLOAD_TARGET_GIB=${AISC_STORE_TARGET_DEFAULT}
 # cand12: admit requests whose book is in the host store ahead of cold books when it fits (AISC_C12_DEFAULT=1)
 ARG AISC_C12_DEFAULT=0
 ENV AISC_HOST_WARM=${AISC_C12_DEFAULT}
+# cand36: synchronize the device around engine steps that copy recurrent-state blocks (AISC_COPY_SYNC_DEFAULT=phase).
+# Works around a timing race that kills the engine with an illegal memory access (Xid 31) when a request resumes at
+# a cached junction while another one prefills; the copy steps are rare (about 4 per minute), so the cost is nil.
+# Requests in flight at such a crash end with an empty stream, which the evaluation client scores as 0 accuracy.
+ARG AISC_COPY_SYNC_DEFAULT=0
+ENV AISC_COW_DIAG=${AISC_COPY_SYNC_DEFAULT}
 # cand14: per-request TPOT budget in the scheduler (AISC_C14_DEFAULT=1)
 ARG AISC_C14_DEFAULT=0
 ENV AISC_TPOT_GUARD=${AISC_C14_DEFAULT}

@@ -47,6 +47,14 @@ export AISC_DETOK_SUFFIX=${AISC_DETOK_SUFFIX:-0}
 #  AISC_PRE_CKPT=1  keep the recurrent state one cache block below the last block boundary of a cold prompt, so a
 #                   sibling whose shared text ends before that boundary resumes there instead of at token 0
 export AISC_PRE_CKPT=${AISC_PRE_CKPT:-0}
+#  AISC_FIRST_CHUNK=K  send the first K generated tokens of a request as one SSE chunk (0/1 = every token separately).
+#                      Allowed by the organizers (Q&A answer of 2026-12-12); see aisc_patches/firstchunk.py
+export AISC_FIRST_CHUNK=${AISC_FIRST_CHUNK:-0}
+#  AISC_COW_DIAG=phase  (image default since cand36) synchronize the device around every engine step that copies
+#                        recurrent-state blocks and the step after it. Avoids the engine crash (illegal memory access,
+#                        Xid 31) seen when a request resumes at a cached junction while another request prefills:
+#                        deterministic after ~19 min of the shuffled 20-book run without it, none in 47 min with it
+export AISC_COW_DIAG=${AISC_COW_DIAG:-0}
 # HTTP keep-alive: uvicorn closes an idle connection after 5 s by default. A client that reuses a pooled connection
 # at that very moment (the official aiohttp client does, ~2 ms window) gets "Server disconnected" = a failed request
 # (seen once in ~2400 local requests, reproduced with scripts/lab/keepalive_race.py: 44 / 640 at 5.000 s +- 15 ms,
@@ -122,14 +130,26 @@ fi
 if [[ $AISC_PMU != 0 ]]; then
   DEFAULT_ARGS+=(--prefix-match-unit "$AISC_PMU" --enable-mamba-shared-prefix-checkpoint)
 fi
-# AISC_MTP=auto (only with the default arguments): the MTP head costs ~0.5 GiB of non-KV GPU memory plus larger
-# KV blocks, so with MTP the pool holds fewer tokens. Try MTP when the usable budget is >= AISC_MTP_TRY_GIB; vLLM
-# then reports the context it can serve ("Maximum concurrency for N tokens per request", logged during engine init,
-# before the API port opens). If N < AISC_MIN_MODEL_LEN (262144, the full context: v0.12.0 kept MTP with a
-# shorter context on the evaluation card and about 8 % of the requests - the longest books, up to 255371 tokens
-# in the local 86 books, not 234692 as assumed before - were refused and scored 0)
-# or the MTP engine fails to start, stop it and start without MTP. Local 3090: usable ~22.2 GiB -> MTP not tried;
-# MTP there would give N = 220864.
+# AISC_MTP=auto (only with the default arguments): the MTP head costs ~1 GiB of non-KV GPU memory plus larger KV
+# blocks (20.05 MB instead of 17.83 MB per 1088 tokens), so with MTP the pool holds fewer tokens. The server must
+# offer the full context (AISC_MIN_MODEL_LEN = 262144): v0.12.0 kept MTP with a shorter one on the evaluation card
+# and about 8 % of the requests failed the per-request accuracy floor. Steps:
+#  1. usable budget >= AISC_MTP_TRY_GIB: start with MTP and let vLLM size the pool. vLLM logs the context it can
+#     serve ("Maximum concurrency for N tokens per request") during engine init, before the host store is
+#     pre-faulted and the API port opens. N >= AISC_MIN_MODEL_LEN -> keep this server.
+#  2. Otherwise stop it and size a second attempt from what the trial logged ("Memory after warmup: ..."):
+#     pool = the blocks the full context needs (+ AISC_MTP_FIXED_SPARE), nothing more.
+#     (a) The card has more free memory than vLLM's physical margin needs (the trial was limited by the budget):
+#         start again with the trial's budget + the missing blocks, if that is <= AISC_MTP_REQ_MAX_GIB (23.0;
+#         the process stays within it + its CUDA context).
+#     (b) The card is limited by its free memory: vLLM keeps a 1 GiB margin plus its measured transient (0.89 GiB)
+#         free, about 0.7 GiB more than the server needs (the fixed-pool images cand7 - cand11 ran all 86 books
+#         with 0.7 - 0.9 GiB free after the pool). Start with --kv-cache-memory-bytes if the pool leaves
+#         AISC_MTP_FIXED_FREE_GIB (1.15) of device memory free and (held + pool) <= AISC_MTP_FIXED_HELD_GIB (22.6),
+#         and keep that server once the API port answers.
+#  3. If step 2 is not possible or that server exits before it is ready: start without MTP.
+# Local 3090: usable ~22.2 GiB -> MTP not tried (AISC_MTP_TRY_GIB=0 forces it: step 1 gives N = 219776, step 2 a
+# pool of 253 blocks).
 MTP_AUTO=0
 if [[ $AISC_MTP == auto && $# -eq 0 ]]; then MTP_AUTO=1; fi
 USE_DEFAULT=0
@@ -139,6 +159,14 @@ if [[ $# -eq 0 ]]; then set -- "${DEFAULT_ARGS[@]}"; USE_DEFAULT=1; fi
 # Use min(free now, GPU_BUDGET_GIB = 23.2 (23.5 up to v0.11.0; a shuffled 86-book run spiked 0.5 GiB above the usable budget, so keep 0.8 GiB under the 24 GiB cap): the server process's own CUDA context comes on top) minus a reserve of
 # 0.5 GiB, expressed as a fraction of total for vLLM. vLLM puts the KV pool into what is left of that after its
 # profile and warm-up, and keeps its own allowance for transient activations inside it (0.87 GiB here).
+# cand37: back to 23.2 (and at most 23.0 GiB requested in step 2(a)). Another team's failure mail quotes the
+# organizers' guide "A100-40GB 기준 상한 0.60": the container sees the whole card and the 24 GiB limit is checked by
+# measurement, so the budget does bind there. 23.2 ran two evaluations (v0.12.0, v0.12.1) without a memory failure and
+# already gives an MTP pool of about 269 blocks (253 needed); 23.6 would leave only 0.4 GiB for the observed spike.
+# (cand32 - cand36 used 23.6: With MTP a block is 20.05 MB and the full 262144 context needs 241 blocks; v0.12.0 (budget 23.2) got
+# between 236096 and 262143 tokens on the evaluation card, i.e. it was short by at most 24 blocks; the local 3090
+# gives 203 blocks at 22.2 GiB usable, which extrapolates to ~249 at 23.1 GiB usable. Process peak observed locally
+# = usable + 0.2 GiB (steady) / + 0.5 GiB (worst spike), so 23.6 stays ~0.4 GiB under the cap; v0.11.0 ran with 23.5.)
 # Local 3090 (22.65 GiB free at start): MTP off -> 300 blocks, 318k tokens, full 262144 context; with 1 GiB less
 # free -> 224 blocks, max-model-len 236096 (the longest dataset request is 234692 + its answer).
 gpu_util() {
@@ -148,9 +176,9 @@ free, total = torch.cuda.mem_get_info()
 budget = min(free, float(os.environ.get('GPU_BUDGET_GIB', '23.2')) * 2**30)
 reserve = float(os.environ.get('GPU_RESERVE_GIB', '0.5')) * 2**30
 print(f'[entrypoint] GPU free {free / 2**30:.2f} of {total / 2**30:.2f} GiB at start, budget {budget / 2**30:.2f} GiB', file=sys.stderr)
-print(f'{(budget - reserve) / total:.4f} {(budget - reserve) / 2**30:.3f}')"
+print(f'{(budget - reserve) / total:.4f} {(budget - reserve) / 2**30:.3f} {free / 2**30:.3f} {total / 2**30:.4f}')"
 }
-read -r GPU_UTIL USABLE_GIB < <(gpu_util)
+read -r GPU_UTIL USABLE_GIB FREE0_GIB TOTAL_GIB < <(gpu_util)
 serve() {
   vllm serve "${MODEL_PATH:-/model}" \
     --served-model-name "${SERVED_MODEL_NAME:-submission}" \
@@ -160,11 +188,15 @@ serve() {
 }
 if [[ $MTP_AUTO == 1 ]]; then
   MIN_LEN=${AISC_MIN_MODEL_LEN:-262144}
-  if python3 -c "import sys; sys.exit(0 if $USABLE_GIB >= float('${AISC_MTP_TRY_GIB:-22.4}') else 1)"; then
-    echo "[entrypoint] MTP auto: usable ${USABLE_GIB} GiB >= ${AISC_MTP_TRY_GIB:-22.4}, trying MTP (needs max-model-len >= $MIN_LEN)"
-    TRY_LOG=$(mktemp /tmp/aisc_mtp_try.XXXXXX)
-    # own session, so the engine core process can be stopped together with the API server
-    setsid bash -c "$(declare -f serve); $(declare -p GPU_UTIL); serve \"\$@\"" _ "$@" "${MTP_ARGS[@]}" --prefill-schedule-interval "$PSI_MTP" > >(tee -a "$TRY_LOG") 2>&1 &
+  TRY_LOG=$(mktemp /tmp/aisc_mtp_try.XXXXXX)
+  # mtp_try <need_ready 0|1> <server args...>: start a server in its own session (so the engine core process can be
+  # stopped together with the API server). Keeps it (waits for it and exits with its status) when it offers
+  # MIN_LEN tokens of context (and, with need_ready, answers on the API port); otherwise stops it, waits until its
+  # GPU memory is back and returns with $verdict set.
+  mtp_try() {
+    local need_ready=$1; shift
+    : > "$TRY_LOG"
+    setsid bash -c "$(declare -f serve); $(declare -p GPU_UTIL); serve \"\$@\"" _ "$@" > >(tee -a "$TRY_LOG") 2>&1 &
     TRY_PID=$!
     trap 'kill -TERM -- -$TRY_PID 2>/dev/null; wait $TRY_PID; exit 143' TERM INT
     verdict=""
@@ -172,7 +204,10 @@ if [[ $MTP_AUTO == 1 ]]; then
       if ! kill -0 "$TRY_PID" 2>/dev/null; then verdict=died; break; fi
       n=$(grep -oE 'Maximum concurrency for [0-9,]+ tokens per request' "$TRY_LOG" | head -1 | grep -oE '[0-9,]+' | tr -d ,) || true
       if [[ -n $n ]]; then
-        if (( n >= MIN_LEN )); then verdict=ok; else verdict="short ($n)"; fi
+        if (( n < MIN_LEN )); then verdict="short ($n)"
+        elif [[ $need_ready == 0 ]]; then verdict=ok
+        elif python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${PORT:-8000}/v1/models', timeout=2)" 2>/dev/null; then verdict=ok
+        fi
       fi
       sleep 0.5
     done
@@ -181,7 +216,7 @@ if [[ $MTP_AUTO == 1 ]]; then
       set +e; wait "$TRY_PID"; rc=$?; set -e
       exit $rc
     fi
-    echo "[entrypoint] MTP auto: MTP engine $verdict, restarting without MTP"
+    echo "[entrypoint] MTP auto: MTP engine $verdict, stopping it"
     kill -TERM -- -"$TRY_PID" 2>/dev/null || true
     for _ in $(seq 120); do kill -0 "$TRY_PID" 2>/dev/null || break; sleep 0.5; done
     kill -KILL -- -"$TRY_PID" 2>/dev/null || true
@@ -191,13 +226,73 @@ if [[ $MTP_AUTO == 1 ]]; then
     for _ in $(seq 60); do pgrep -f "vllm serve" >/dev/null || break; sleep 0.5; done
     python3 -c "
 import time, torch
-want = $USABLE_GIB * 2**30
+want = ($FREE0_GIB - 0.2) * 2**30
 for _ in range(120):
     free, _t = torch.cuda.mem_get_info()
     if free >= want: break
     time.sleep(0.5)" || true
     rm -f /dev/shm/vllm_offload_*.mmap 2>/dev/null || true
-    read -r GPU_UTIL USABLE_GIB < <(gpu_util)
+  }
+  if python3 -c "import sys; sys.exit(0 if $USABLE_GIB >= float('${AISC_MTP_TRY_GIB:-22.4}') else 1)"; then
+    echo "[entrypoint] MTP auto: usable ${USABLE_GIB} GiB >= ${AISC_MTP_TRY_GIB:-22.4}, trying MTP (needs max-model-len >= $MIN_LEN)"
+    mtp_try 0 "$@" "${MTP_ARGS[@]}" --prefill-schedule-interval "$PSI_MTP"
+    # step 2: second attempt sized from what the trial measured on this card
+    STEP2=$(python3 - "$TRY_LOG" "$FREE0_GIB" "$MIN_LEN" "$TOTAL_GIB" "$USABLE_GIB" <<'PYEOF' || true
+import os, re, sys
+log, free0, min_len, total = open(sys.argv[1], errors="replace").read(), float(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])
+usable1 = float(sys.argv[5])                                             # budget the trial ran with
+G = 2 ** 30
+block = int(os.environ.get("AISC_MTP_BLOCK_BYTES", "20054016"))        # 9 layers x 2228224 B per 1088 tokens
+block_tokens = int(os.environ.get("AISC_MTP_BLOCK_TOKENS", "1088"))
+m = re.search(r"Memory after warmup: ([0-9.]+) GiB free, ([0-9.]+) GiB committed to the KV cache, ([0-9.]+) GiB kept"
+              r".*?; (\d+) KV cache blocks", log)
+n = re.search(r"Maximum concurrency for ([0-9,]+) tokens per request", log)
+if not m or not n:
+    print("[entrypoint] MTP auto: no sizing lines in the trial log, no second attempt", file=sys.stderr); sys.exit(0)
+headroom = float(m.group(1)) + float(m.group(2))                        # device memory free apart from the KV pool
+kept, blocks1, n1 = float(m.group(3)), int(m.group(4)), int(n.group(1).replace(",", ""))
+extra = max(blocks1 - -(-n1 // block_tokens), 0)                         # blocks a request needs besides its tokens
+need = -(-min_len // block_tokens) + extra + int(os.environ.get("AISC_MTP_FIXED_SPARE", "2"))
+blocks = int(os.environ.get("AISC_MTP_FIXED_BLOCKS", "0")) or need
+pool = blocks * block / G
+held = free0 - headroom                                                  # held by the server after warm-up
+print(f"[entrypoint] MTP auto: trial {blocks1} blocks for {n1} tokens; free apart from the pool {headroom:.2f} GiB, "
+      f"held {held:.2f} GiB, kept for transients {kept:.2f} GiB; the full context needs {need} blocks, "
+      f"using {blocks} ({pool:.2f} GiB)", file=sys.stderr)
+if blocks < need:
+    sys.exit(0)
+# (a) the card has room beyond vLLM's physical margin (1 GiB + kept): the trial was limited by the budget. Let vLLM
+#     size the pool again with just the budget this pool needs; it then also caps torch's allocator, so the
+#     process stays within that budget (+ its CUDA context).
+requested = usable1 + (blocks - blocks1) * block / G + 0.05          # the trial got blocks1 with usable1
+if headroom - 1.0 - kept >= pool + 0.05:
+    if requested <= float(os.environ.get("AISC_MTP_REQ_MAX_GIB", "23.0")):
+        print(f"sized {requested / total:.4f} {requested:.3f}")
+    else:
+        print(f"[entrypoint] MTP auto: would need a budget of {requested:.2f} GiB, too close to the cap", file=sys.stderr)
+    sys.exit(0)
+# (b) the card is limited by its free memory: a fixed pool of exactly these blocks, if enough stays free for
+#     transients (a long request grows the process by ~1.1 - 1.3 GiB over the state after warm-up when that much is
+#     free, and ran with 0.9 GiB in cand7 - 11) and the total stays under the cap.
+by_free = headroom - float(os.environ.get("AISC_MTP_FIXED_FREE_GIB", "1.15"))
+by_cap = float(os.environ.get("AISC_MTP_FIXED_HELD_GIB", "22.6")) - held
+if min(by_free, by_cap) >= pool:
+    print(f"fixed {blocks * block}")
+else:
+    print(f"[entrypoint] MTP auto: a fixed pool may take {min(by_free, by_cap):.2f} GiB, not enough", file=sys.stderr)
+PYEOF
+)
+    read -r STEP2_MODE STEP2_VAL STEP2_REQ <<< "${STEP2:-}" || true
+    if [[ $verdict != died && ${STEP2_MODE:-} == sized ]]; then
+      echo "[entrypoint] MTP auto: trying MTP again with a budget of $STEP2_REQ GiB (gpu_memory_utilization $STEP2_VAL)"
+      GPU_UTIL=$STEP2_VAL
+      mtp_try 0 "$@" "${MTP_ARGS[@]}" --prefill-schedule-interval "$PSI_MTP"
+    elif [[ $verdict != died && ${STEP2_MODE:-} == fixed ]]; then
+      echo "[entrypoint] MTP auto: trying MTP with a fixed pool of $STEP2_VAL bytes"
+      mtp_try 1 "$@" "${MTP_ARGS[@]}" --prefill-schedule-interval "$PSI_MTP" --kv-cache-memory-bytes "$STEP2_VAL"
+    fi
+    echo "[entrypoint] MTP auto: starting without MTP"
+    read -r GPU_UTIL USABLE_GIB FREE0_GIB TOTAL_GIB < <(gpu_util)
   else
     echo "[entrypoint] MTP auto: usable ${USABLE_GIB} GiB < ${AISC_MTP_TRY_GIB:-22.4}, MTP off"
   fi

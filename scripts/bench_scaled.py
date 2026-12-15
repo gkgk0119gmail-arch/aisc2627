@@ -11,6 +11,8 @@ Environment variables (all optional; defaults reproduce the official sample exac
                  withinbook: book order kept, the 6 siblings of each book shuffled (a next/blank request may
                  arrive before the summary -> tests the Mamba checkpoint position, not book eviction)
   BURST=n        send the first n requests at t=0 (queue build-up), rest Poisson
+  TRUNC_CHARS=n  keep only the first n characters of every book (other prompt-length regimes than the sample's
+                 100k-250k tokens; the summary gold then no longer matches, compare latency and outputs only)
 usage (from the 2627/ repo root): bench_scaled.py <bench.py args>"""
 import os, random, sys
 sys.path.insert(0, "client")
@@ -23,6 +25,18 @@ if os.environ.get("BOOKS"):
 bench.NEXT_PER_BOOK = int(os.environ.get("NEXT", bench.NEXT_PER_BOOK))
 bench.BLANK_PER_BOOK = int(os.environ.get("BLANK", bench.BLANK_PER_BOOK))
 ORDER = os.environ.get("ORDER", "book")
+TRUNC = int(os.environ.get("TRUNC_CHARS", "0"))
+if TRUNC:
+    import sample_workloads as _sw
+    _orig_load = _sw.load_books
+
+    def _load_books(ids):
+        rows = _orig_load(ids)
+        for row in rows:
+            row["context"] = row["context"][:TRUNC]
+        return rows
+
+    _sw.load_books = _load_books
 BURST = int(os.environ.get("BURST", "0"))
 
 _orig_build = bench.build_requests

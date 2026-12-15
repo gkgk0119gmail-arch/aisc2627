@@ -1435,3 +1435,447 @@ Diagnosis: `AISC_MIN_MODEL_LEN` was 236096 because I had the longest dataset req
 | `c18_S2_k1.5` | 0 / 0 | 262144 | 0.0596 | 5.2 | 324 ms |
 
 **v0.12.1 = cand18, pushed 2026-12-15 03:07 KST** (manifest digest sha256:e33ebf4e..., single-platform docker v2).
+
+## 2026-12-15: engine crash (Xid 31) in cand18 = v0.12.1 on the shuffled 40-book run
+
+Scenario: 40 books (every second one of the 86), visits shuffled, k=4, `--shm-size 200g` (host store 193 GiB).
+cand18 crashed 3 of 3 times, after 17, 39 and 46 min: "CUDA error: an illegal memory access" /
+CUBLAS_STATUS_EXECUTION_FAILED surfacing in the next GEMM; kernel log: Xid 31, MMU fault, ENGINE GRAPHICS,
+FAULT_PDE, twice a read and once a write. Never seen before on book-order runs, on the 86-book shuffled run at k=3
+(4 h, cand16) or at a 64 GiB store.
+
+What is known:
+- The faulting addresses (0x7d1e_16300000 R, 0x7b46_fdd04000 W, 0x7a6d_0acca000 R) are HOST virtual addresses:
+  device memory lives at 0x2_04a00000..0x4_c4000000 in this process, the offload mmap, the pinned embedding table
+  and the glibc arenas at 0x7a38..0x7a6e. For the third crash `/proc/<pid>/maps` was captured: the address is inside
+  a glibc arena reserve, 18.5 GiB past the end of the offload region (0x7a382a700000-0x7a686a000000), and the pinned
+  embedding table (EMBED_UVA, 2 GiB mapping) starts exactly at the end of the offload region. So a compute-engine
+  kernel dereferenced host pointer + offset where nothing is mapped on the GPU: an offload copy with a host block
+  address outside the region, or the embedding gather with an index far out of range (reads only), or a pinned
+  buffer that was unmapped while still in use.
+- Common to the three crashing steps: a sibling resuming mid-block (FINE_HITS junction, 35-43 scheduled tokens),
+  `kv_cache_block_copies` of 3 blocks, a store job for those blocks, a host->GPU load in flight. GPU block ids all
+  inside the pool; GPU memory flat.
+- The Triton swap kernel is NOT involved: `_select_swap_blocks_fn` never selects it here (max page size above its
+  threshold). The `AISC_NO_TRITON_SWAP` patch (cand19) was a no-op and has been removed; cand19 crashed the same way.
+- d3: cand18 with `CUDA_LAUNCH_BLOCKING=1` ran the same scenario for 98 min (177 requests returned, 0 non-200, no Xid)
+  until it was stopped by hand, i.e. about twice as long as the longest of the three crashing runs: points at a
+  timing-dependent cause (not proof: roughly a 5 % chance if the crash times were exponential with the same mean).
+
+Diagnostic image cand20 = cand18 + `AISC_XFER_CHECK` (default off): every offload transfer's descriptors are
+checked against the registered host region before submission and logged if outside; the embedding table address is
+logged. Next: same scenario with cand20 and `AISC_XFER_CHECK=1`.
+
+d4 (cand20, `AISC_XFER_CHECK=1`): crashed after 20 min, Xid 31 write fault at 0x7a32_86c60000.
+- 0 bad descriptors in every transfer submitted before the crash: host addresses always inside the registered
+  region [0x7a014a700000, 0x7a318a000000), device addresses in [0x302220000, 0x4b3400000). Wrong offload addresses
+  at submission time are ruled out.
+- Embedding table at 0x7a318a000000 (2 GiB mapping); the fault is 3.95 GiB above its base and is a write: not the
+  embedding gather.
+- The address is again inside a glibc thread arena that had only 132 KiB committed in the last map snapshot
+  (arena 0x7a3284000000, fault 44.4 MiB into it; third crash: arena 0x7a6d08000000, fault 44.8 MiB into it).
+  Same offset in two processes: some thread transiently holds ~45-50 MiB of malloc'ed buffers that the GPU reads
+  or writes, and they are gone (heap trimmed) when the kernel touches them. 3 KV blocks are 51 MiB (17 MiB each),
+  the crashing steps all had a 3-block store.
+- All four tracebacks end in the same place, the second cuBLAS call of a GDN layer (`in_proj_ba`, sequential
+  branch of `execute_in_parallel`), i.e. where the pending asynchronous error is first checked.
+Working hypothesis: the driver's batched copy (`cuMemcpyBatchAsync`, used by `swap_blocks_batch`) stages through
+host buffers of a driver thread and loses a race. Test d5: cand21 = cand20 + `AISC_XFER_MODE=loop`, which submits
+the same copies as individual `cudaMemcpyAsync` calls on the same stream (same ordering and asynchrony).
+
+d5 (cand21, `AISC_XFER_MODE=loop`): crashed after 18 min (read fault at 0x7fc6_7e300000, again 0 bad descriptors).
+The batched-copy hypothesis is wrong; the offload copies are not the cause.
+
+Pattern over the five recorded fault addresses: the low 20 bits are a multiple of 4096 * 4 bytes (token positions
+0, 4096, 98304, 206848 as int32), the rest moves in 1 MiB steps. `RequestState.all_token_ids` is a
+(max_num_reqs, max_model_len) int32 `StagedWriteTensor` kept in pinned HOST memory and accessed by GPU kernels in
+place (UVA): row stride 262144 * 4 = 1 MiB. So a kernel reads/writes row r of that table with r far out of range.
+
+Mechanism (vllm/v1/worker/gpu/buffer_utils.py, model_runner.py): `StagedWriteTensor.apply_write` launches a
+kernel that reads its row indices, starts, lengths and contents from `UvaBufferPool` buffers (pinned host memory,
+2 buffers per tensor, used alternately: "callers must retire a slot's GPU readers before reuse"). A step with
+`total_num_scheduled_tokens == 0` returns from `execute_model` right after launching those kernels, without waiting
+for the GPU, so several such steps during one long forward pass rewrite (or reallocate, when a longer prompt
+arrives) a buffer whose reader is still queued. That needs new requests / block-table updates arriving in
+token-less steps while the GPU is busy: 4x arrival rate, slow throttled GPU, requests parked on host->GPU loads -
+the "KV fetch in progress" seen in every crashing step. CUDA_LAUNCH_BLOCKING hides it because the reader runs at
+launch.
+
+cand22 = cand21 + `AISC_SLOT_GUARD` (default on): record an event at the start of every `execute_model`, and at
+the start of step k wait for the event of step k-1 (everything launched up to step k-2 has then completed, so the
+buffers used by step k-2 can be reused). It logs how often it had to wait. Test d6: same scenario, no other flags.
+
+d6 (cand22, `AISC_SLOT_GUARD=1`): crashed after 18 min with 0 early buffer reuses detected -> the staging-buffer
+reuse hypothesis above is NOT confirmed (the guard stays in the code, default off). The "1 MiB rows + token
+position" reading of the fault addresses was over-interpretation: fault addresses are page aligned anyway.
+d7 (cand18, `AISC_DCE=0 AISC_ATTN_BF16=0 AISC_DCE_MTP_TAIL=0`): crashed after 18 min -> not my GPU-side patches.
+
+Solid facts so far:
+- The crash is deterministic in the workload: d5, d6, d7 died at the same point (31 requests returned, ~18 min):
+  a step with two prefilling requests - a sibling resuming at a junction with 35 tokens (block index 93) and a
+  1088-token chunk of another request - `kv_cache_block_copies` of 3 [src, dst] pairs, and a store job for the 4
+  blocks at index 93 of the resuming request. All earlier crashes had the same shape (35-43 tokens + 3 copies).
+- Ruled out: Triton swap kernel, wrong offload descriptors, `cuMemcpyBatchAsync`, cross-step staging-buffer reuse,
+  DCE / ATTN_BF16 / MTP_TAIL. CUDA_LAUNCH_BLOCKING=1 survived 98 min.
+Next: the copy-on-write block copy (`copy_kv_cache_blocks_inplace`) is in every crashing step and is a rare path
+(the tail block must still be referenced by another request). cand23 = + `AISC_COW_DIAG` (logs every call and the
+geometry of the tensors it runs over; `=sync` synchronizes around it). d8: `AISC_COW_DIAG=1`.
+
+d8 (cand23, `AISC_COW_DIAG=1`): crashed at the same point. The copy-on-write copy ran 15 times without harm
+before the crashing step (call #16), all tensors on the device, whole-storage path, ids in range: the copy itself
+is fine.
+d10 (cand24, `AISC_UVA_SLOTS=16`): crashed at the same point -> staging-buffer reuse is ruled out as a family
+(within a step as well).
+Crash step in detail (d8): no new requests; cached B = (num_computed_tokens 101888, no new block ids, 35 tokens),
+cached A = (num_computed_tokens 2176, one new block per group, 1088 tokens); copies [60->162, 61->158, 62->70];
+store job for B's blocks [162, 158, 70, 118] at block index 93. A is a request of a cold book that TRAILS an
+in-flight request of the same book ("fine_hits: junction #2 at 2176 (resume 0, prompt 122396)" ... "#10 at 5440"):
+the first time in the run that two requests of one cold book overlap. B gets a copy-on-write although it is not
+new to the runner and receives no block-table update in that step -> check whether the runner's view of B (block
+table, GPU-side num_computed_tokens) still matches the scheduler's. d11: cand25 `AISC_NCT_SYNC=1` (logs every
+running request whose num_computed_tokens the scheduler changed other than by the tokens it scheduled).
+cand26 adds a per-step trace of new/cached requests and their blocks for steps that add a request or copy blocks.
+
+d12 (cand26, trace + `AISC_NCT_SYNC=1`): crashed at the same point (step 2663 of the engine). Reading the trace:
+- KV groups 0-2 are the GDN (recurrent state) groups, group 3 is attention; only group-3 blocks are zeroed. The
+  "copies" of the crashing steps are the MambaManager path for a RUNNING request with a partial hit ("the worker
+  block table of a running request is append-only, so the request must stay on source_block; move the cache entry
+  to cow_block"): the state at the junction is copied to a fresh block that becomes the cache entry (and is stored
+  to the host), the request keeps writing its own block. Block ids that looked reused are GDN state blocks that
+  were legitimately released as the request advanced. Nothing inconsistent on the scheduler side.
+- The same kind of step (final 27-42 token chunk of a running request with 3 state copies + another request's
+  1088-token chunk) ran before without a crash (e.g. steps 2532, 2604); the 16th one crashes.
+- No real discontinuity of num_computed_tokens among the logged cases (the detector's bookkeeping gave false
+  positives for requests that skip steps; to be fixed if needed again).
+- The error always surfaces at the second cuBLAS call of the forward pass, so the faulting kernel runs right at
+  the start of that step: block zeroing, the state copy, staged writes, input preparation (reads the host-resident
+  token table), the embedding gather (host-resident table), first norm / GEMM.
+cand27: `AISC_COW_DIAG=phase` synchronizes after every phase and after every module of the forward pass in a step
+that copies blocks and in the following one, and reads back the GPU-side request state. d13 running.
+
+d13 (cand27, `AISC_COW_DIAG=phase`): **no crash**. Stopped by hand after 47 min, 72 requests returned, 97
+synchronized steps, 0 Xid (d5-d12 all died at 18 min / 31 requests). GPU-side request state read back in those
+steps always matched the CPU side (`nct_cpu == nct_gpu`). Together with the 98-min `CUDA_LAUNCH_BLOCKING=1` run
+this makes it a timing race around the steps that copy state blocks, not wrong data computed by the scheduler.
+
+Address re-check against the d12 map snapshot: pinned host memory is `rw-s /dev/zero` (cudaHostAlloc; 23 mappings,
+2.2 GiB with the embedding table), so glibc arenas are never GPU-mapped. The three big `---p` regions (4024 MiB at
+0x2_04a00000, 7200 MiB at 0x3_02000000, 13440 MiB at 0x778a_2e000000; 24.6 GiB in total = the GPU's memory) are
+the driver's address reservations for device memory, i.e. part of the device memory has "host-looking" addresses.
+The d12 fault (0x778d_c7f24000, read) is 1.3 GiB above the end of the third one, in a fully `---p` 64 MiB region.
+All 8 KV storages are in the second region. The earlier "45-50 MiB of malloc'ed buffers in a thread arena" reading
+does not hold (d12's offset is different).
+
+Next: bisect the synchronization points with `AISC_PHASE_MASK` (cand28: 1 step start, 2 before update_requests,
+4 after update_requests, 8 input preparation, 16 every module, 32 post-update / step end; `AISC_PHASE_NEXT=0` =
+copy step only). cand29 also logs the allocator's device-level counters (`num_device_alloc`, `num_device_free`,
+`num_alloc_retries`) whenever they change, to test "cached device memory released while kernels that use it are
+still queued".
+- d14 (cand28, mask 7, copy step only):
+  stopped by hand after 6 min (no result) when the lead below looked more specific.
+- d15 (cand30, `AISC_COW_DIAG=1 AISC_EC_SYNC=log VLLM_DEBUG_WORKSPACE=1`): crashed at the same step 2663 (10:49:53,
+  read fault at 0x7030_0ff14000). **No allocator activity at the crash**: `num_device_free` stayed at 172 from startup
+  (reserved 16.4 GiB, far below any cap), 0 run-time `empty_cache()` calls, workspace locked with no sizes. So
+  "cached device memory released under queued kernels" is refuted as well.
+
+## 2026-12-15: v0.12.1 evaluation result and what the three evaluated scores say
+
+Mail 07:04 KST: **failed on the latency SLO**. 0.036 req/s, 0 errors, all requests completed, mean accuracy passed,
+about 25 % of the requests within the TTFT / TPOT limits. (The Xid 31 crash above is therefore not what fails the
+evaluation: all three evaluated runs had 0 errors. It stays a local shuffled-order problem, lower priority.)
+
+| tag | config | score | organizers' summary |
+|---|---|---|---|
+| v0.11.0 | MTP off, 64 GiB store, PSI 2 | 0.0352 | time limit, ~2 % unfinished, accuracy ~100 %, SLO ~30 % |
+| v0.12.0 | MTP on (context < 262144), 256 GiB store | 0.0443 | per-request accuracy 92 %; "not a load / resource problem" |
+| v0.12.1 | MTP off, 256 GiB store, PSI 3 | 0.036 | SLO ~25 % |
+
+- The store size made no difference, MTP made +23 %. v0.12.0's mail arrived 81 min after the push, so the run is at
+  most ~70 min: N <= ~190 requests (not the 516 / 4 h assumed on 12-14).
+- A model that fits all three: books are processed one after another (two long books do not fit the pool), each
+  costs prefill P + summary decode D, and MTP halves D: (P + D) / (P + D/2) = 1.23 gives D = 0.38 of the total,
+  e.g. 104 s + 63 s per 6-request book. The hidden load is heavier than the public sample (longer books and / or a
+  higher rate) and we do not keep up; requests then queue past 10x TTFT.
+- Local MTP-on soaks (c7 - c11, all 86 books, fixed 5 GiB pool, full context) against the MTP-off soak
+  `c16b_all86_k3`: 0 - 0.4 % of the requests below 60 % of the reference score. MTP itself is not an accuracy risk;
+  v0.12.0 lost its 8 % to the shortened context.
+- TPOT: the client computes (done - first chunk) / (output tokens - 1). Vanilla vLLM 0.34 (`probe_vanilla_b71`,
+  book 71, 68k tokens, local): the first two tokens arrive together, then one per 40 - 45 ms; TPOT 39 - 66 ms for
+  every kind, stream closes 42 - 82 ms after the last token. Ours under load (`c16b_all86_k3`): blank answers
+  (4 - 6 tokens) median 57 ms, p90 144 ms, max 222 ms; S2: median 104 ms, max 324 ms.
+- Organizers' Q&A (asked 12-11, answered 12-12): sending the first N (e.g. 4 - 8) generated tokens as one SSE chunk
+  is allowed. `aisc_patches/firstchunk.py` (`AISC_FIRST_CHUNK=8`): the first chunk waits for 8 tokens or the end of
+  the request; an answer of <= 8 tokens then has TPOT ~ (stream close delay) / (n - 1).
+
+cand31 = cand18 + `AISC_FIRST_CHUNK=8`. cand32 = cand31 + `AISC_MTP=auto` (MTP only when the full 262144 context
+fits, else restart without it) + default `GPU_BUDGET_GIB` 23.6.
+
+### cand32 validation, long books at the real rate (12-15, local)
+
+Books 8, 40, 139, 2 (24 requests of 241k - 255k tokens), `TIME_SCALE=1`, Poisson 0.1 rps, book order.
+MTP is emulated locally with `AISC_MTP=1 KV_CACHE_BYTES=4933287936` (246 blocks -> max context 256,768; the
+local card has no room for the vLLM-sized MTP pool at 262144).
+
+| run | image | errors / non-200 | duration | req/s | accuracy | TTFT mean / max (size-aware ratio max) | TPOT mean / max | server peak |
+|---|---|---|---|---|---|---|---|---|
+| `c32m_long4_k1` | cand32, MTP on, first chunk 8 | 0 / 0 | 901 s | 0.0266 | 0.8958 | 620 / 891 s (3.1) | 22 / 36 ms | 22,986 MiB |
+| `c18_long4_k1` | cand18 = v0.12.1, MTP off | 0 / 0 | 1130 s | 0.0212 | 0.8950 | 762 / 1117 s (3.9) | 81 / 129 ms | 22,681 MiB |
+
+- Duration ratio 1130 / 901 = 1.25, the evaluated ratio v0.12.0 / v0.12.1 is 0.0443 / 0.036 = 1.23: the hidden
+  run behaves like serial long books, and MTP is worth the same there as here.
+- First chunk: blank answers (4 - 5 tokens) leave in one chunk, TPOT 0.3 - 0.5 ms (MTP off: 56 - 129 ms).
+  Next answers 23 - 36 ms (MTP off 64 - 102 ms), summaries 34 - 36 ms (54 - 58 ms).
+- Summaries are longer with MTP (817 - 1034 tokens vs 698 - 1089), ROUGE per summary within +-0.03 of MTP off.
+
+### 12-15 midday: will MTP get the full context on the evaluation card? (re-reading v0.10.0 / v0.12.0)
+
+Facts checked today:
+
+- An over-length prompt is answered with HTTP 400 (`BadRequestError`, "maximum context length is N tokens"; tested
+  on the running cand32 server with a 300k-token prompt). The public client counts that as a request error. The
+  v0.12.0 mail says "오류 없이 전 요청이 완료" and 8 % below the per-request floor, so "the long books were refused"
+  (my diagnosis of 12-15 00:30) does not fit the mail unless the organizers' harness scores a 400 as an empty
+  answer. Open: (A) context shorter than the longest prompts, or (B) something in the MTP path that only the
+  evaluation run exercised.
+- Local evidence against (B): same-prompt comparison of MTP-on runs with the MTP-off reference `c16b_all86_k3`
+  (score < 0.6 x reference): `c11_all86_k3` 1 of 516, `c11_all86_k2.2` 1 of 516, `c11_all86_shuf_k3` 1 of 321,
+  `c32m_long4_k1` 0 of 24; MTP-off `c16_all86_shuf_k3` 0 of 497. Next / blank answers are byte-identical to the
+  MTP-off run in 98 %; summaries differ in every run (also MTP off vs MTP off), ratio p5 0.84 - 0.88.
+  (The 3 - 7 % I first saw for the shuffled 40-book runs were different questions under the same request id.)
+- Book lengths, 86 local books: requests above N tokens: 12.8 % (212000), 10.5 % (219776), 8.1 % (225000),
+  7.0 % (230000), 4.7 % (236096 - 241000), 3.5 % (245000), 1.2 % (250000), 0 (256768).
+- vLLM sizing of the extensible pool (`measure_kv_cache_bytes`): available = min(requested - non-KV used,
+  free apart from the pool - max(1 GiB, 0.75 x transient)) - max(transient peak, torch reservation growth).
+  Local 3090, MTP on: 5.84 GiB free after warm-up, non-KV 16.79 GiB (MTP off 15.77), kept for transients 0.89
+  -> 212 blocks = 219776 tokens; the binding term is the physical one (free - 1 GiB), `GPU_BUDGET_GIB` does not
+  matter here. It matters only where the card has more free memory than the budget.
+- A request needs 10 pool blocks besides its tokens with MTP (212 blocks -> 202 x 1088 tokens); the full context
+  needs 241 + 10 = 251 blocks = 4.69 GiB. v0.12.0 kept MTP, so it had >= 227 blocks (N >= 236096) on the
+  evaluation card; if (A) holds it had < 251.
+- cand32 (budget 23.6 instead of 23.2) adds 0.4 GiB = 21 blocks only if the evaluation card is budget-bound, and
+  nothing if it is bound by free memory. Not enough to rely on.
+
+**cand33** (image sha256:e26bc901...) = cand32 + a second MTP attempt in the entry point: if vLLM's own sizing gives
+less than 262144 tokens, the trial's log ("Memory after warmup: X GiB free ...") tells what this card has; a fixed
+pool is sized to leave 1.15 GiB of device memory free and to keep (held after warm-up + pool) <= 22.6 GiB; if it
+holds the full context the server is started with `--kv-cache-memory-bytes` and kept once the API port answers,
+otherwise (or if that server exits before it is ready, as v0.10.0's fixed 5.0 GiB pool did on the evaluation card)
+the server starts without MTP. Local numbers: fixed pool 253 blocks (needs 252).
+
+### 12-15 12:15 - 12:50: the v0.12.0 evaluation path under load (`v12auto_p20_shuf_k1`), cand32 default path
+
+| run | image / path | errors | req/s | TTFT ratio max | TPOT mean / max | accuracy vs MTP-off reference |
+|---|---|---|---|---|---|---|
+| `c32_S2_k1.5` | cand32, default path (local: MTP off), first chunk 8 | 0 (non-200: my own over-length probe) | 0.0598 | 5.2 | 59 / 176 ms (cand18: 324 ms max; blank answers 0.2 - 0.4 ms) | - |
+| `v12auto_p20_shuf_k1` | pushed v0.12.0 image, `AISC_MTP_TRY_GIB=0 AISC_MIN_MODEL_LEN=200000`: MTP kept, pool sized by vLLM (217 blocks, max-model-len 225216), first 20 of the 86 books, shuffled, real rate | **18** (books 2, 8, 30: HTTP 400, the client records `RuntimeError: HTTP 400`) | 0.0522 (102 ok / 1955 s) | 8.3 | 51 / 310 ms | 102 same-prompt requests: 84 identical outputs, **1 below 0.6 x reference** (`en_sum_next/26/1`, answer B instead of D); means: summaries 0.340 / 0.342, next 0.911 / 0.928, blank 0.971 / 0.971 |
+
+- The path v0.12.0 took on the evaluation card (MTP auto kept, extensible pool, shortened context) is accurate for
+  every request that fits and refuses the rest with HTTP 400. With the public client those are request errors, not
+  low scores. So either the organizers' harness reports a 400 as a failed-accuracy request ("오류 없이" in the mail
+  then only means no transport errors / timeouts), or the 8 % have a cause that no local run shows. Nothing local
+  supports the second reading (MTP-on answers below 0.6 x reference: 2 of ~1200 short answers, 1 of ~190
+  summaries over all MTP-on runs on record).
+- Result mail timing: v0.12.0 was pushed 23:04 and the mail came 00:25, so pull + start + run took <= 81 min and
+  the run has at most ~200 requests (0.0443 req/s x 75 min); v0.11.0's "time limit, 2 % unfinished" at
+  0.0352 req/s then gives a limit of 60 - 90 min (N ~ 130 - 195). The 516-request / 4 h picture of 12-14 is wrong.
+
+### 12-15 12:52 - 13:16: cand33 entry point, all three start-up paths (local, `AISC_MTP_TRY_GIB=0`)
+
+| run | path taken | start-up | result |
+|---|---|---|---|
+| `c33_step3_start` (fixed pool forced to 420 blocks) | trial N = 225216 -> fixed pool: `CUDA out of memory` at the KV allocation, 32 s after its start -> MTP off, 262144, 1.23x | **278 s** | ready |
+| `c33_step2_long4_k1` (books 8, 40, 139, 2, real rate) | trial N = 225216 (217 blocks; 5.96 GiB free apart from the pool, 16.77 GiB held) -> fixed pool 257 blocks -> MTP on, 262144, 1.03x | 237 s | 0 errors / 0 non-200, 845 s (cand32 emulation with 246 blocks 901 s, MTP off 1130 s), 0.0284 req/s, accuracy 0.8911, TTFT ratio max 2.8, TPOT 23 / 56 ms, no request below 0.6 x MTP-off, server peak 23160 MiB |
+
+- A fixed pool that does not fit fails immediately when the KV tensor is allocated (this is what v0.10.0 hit on
+  the evaluation card on 12-11: "KV cache larger than the free GPU memory"), so the third step costs ~40 s more.
+- GPU memory growth after "ready" in recent runs: 420 - 680 MiB; over the emptied state after warm-up the fixed
+  246-block run grew by ~1.1 GiB (torch keeps what it once reserved), cand7 - 11 ran with 0.9 GiB of room.
+  -> **cand34** (sha256:01f3c585...): the second attempt takes only the blocks the full context needs
+  (241 + 10 + 2 spare = 253) when they leave >= 1.15 GiB free, instead of as many as fit; everything else stays
+  free for transients. Queue `val_c34.sh` (all with `AISC_MTP_TRY_GIB=0`): `c34_p20_shuf_k1` (same scenario as
+  `v12auto_p20_shuf_k1`, now with the full context), `c34_shuf40_k4` (the scenario in which cand18 hit Xid 31 after
+  18 min), `c34_all86_k3` (book order, same prompts as `c16b_all86_k3`).
+- `c33_step2_S2_k1.5` (second-attempt path, MTP on, 262144, 257 blocks): 0 errors / 0 non-200, 0.0637 req/s
+  (`c32_S2_k1.5` with MTP off: 0.0598), TTFT ratio max 5.4 (5.2), TPOT 33 / 120 ms (59 / 176 ms), accuracy 0.8511
+  (0.8525), no request below 0.6 x the MTP-off run, server peak 23164 MiB.
+
+### 12-15 13:40 - 14:25: `c34_p20_shuf_k1` (cand34, forced MTP path, full context, shuffled 20 books, real rate)
+
+Start-up 237 s (trial 217 blocks -> fixed pool 253 blocks, 262144, 1.01x). 120 of 120 requests, 0 errors / 0 non-200,
+2596 s, 0.0462 req/s (the v0.12.0 path with three books refused: 102 in 1955 s), TTFT p50 / p90 / max 383 / 1690 /
+2129 s (size-aware ratio max 8.4, 6 above 8 x), TPOT 24 / 192 ms. Same prompts as `c16b_all86_k3`: 100 identical
+outputs, **0 below 0.6 x reference**; means summaries 0.331 / 0.339, next 0.922 / 0.922, blank 0.976 / 0.976.
+Server peak 23344 MiB = 1.3 GiB above (held + pool): with a fixed pool torch's allocator has no cap and grows
+until the card is full (about 0.2 GiB was left free here).
+
+-> **cand35** (sha256:6512bab7...): the second attempt has two variants. (a) If the trial was limited by the budget
+and not by the card (free apart from the pool - 1 GiB - kept >= pool), vLLM sizes the pool again with the trial's
+budget + the missing blocks + 0.05 GiB (at most 23.3 GiB), so its own allocator cap applies and the process cannot
+grow towards the 24 GiB limit on a card with spare memory. (b) Otherwise the fixed pool as in cand34.
+
+### 12-15 14:26 - 16:45: c34_shuf40_k4 (the scenario in which cand18 died of Xid 31)
+
+cand34, forced MTP path (fixed pool of 253 blocks, max-model-len 262144), 40 shuffled books, k=4, 240 requests.
+
+| run | requests | errors | non-200 | duration | TTFT ratio max | TPOT mean/max | server peak | startup |
+|---|---|---|---|---|---|---|---|---|
+| c34_shuf40_k4 | 240/240 | 0 | 0 | 8188 s | 8.0 (none above 8) | 18 / 181 ms | 23,353 MiB | 242 s |
+
+- No crash, no Traceback, no Xid in 2.3 h. cand18 (MTP off) died twice in this scenario at about 18 min, so this is not
+  evidence that the Xid 31 cause is gone, only that this path survived the same load once.
+- Accuracy against MTP-off references with the same gold and input length (45 requests match, mostly summaries):
+  1 below 0.6x, `en_sum/54/0` (0.0932 vs 0.3616, 234,391 tokens, 1200 output tokens, self-correction loop about the title).
+- That request across all past runs: MTP off (c13, c15, c16b) 3 of 3 good, starting with "**Summary of Ivanhoe**";
+  MTP on 12 of 17 looping (c7, c9, c10, c11, c34 ...), 5 of 17 good (c8_all86, c8cap, edf_seg, base_seg, shuf40_c12d).
+  The first output token already differs ("Set" vs "**"), so the split happens in the prefill numerics, not in the
+  speculative step. Same class as the book 48 loop noted on 12-08: a near-tie prompt whose outcome is fixed per
+  (image, scenario). Against a clean baseline output it is one request below the 60 % floor (1 of 516 in the 86-book set).
+  Not fixable without changing outputs; stated as a known risk in the submission decision.
+
+### 12-15 16:48 - 17:02: cand35 start-up paths
+
+| run | override | trial | second attempt | result | startup |
+|---|---|---|---|---|---|
+| c35_stepA_start | `AISC_MTP_TRY_GIB=0 GPU_BUDGET_GIB=21.0 AISC_MIN_MODEL_LEN=200000` | 155 blocks, 157,760 | (a) budget 20.5 -> 21.316 GiB, 198 blocks (196 needed) | MTP on, 204,544 | 237 s |
+| c35_stepB_start | `AISC_MTP_TRY_GIB=0` | 217 blocks, 225,216 | (b) fixed pool 253 blocks (5,073,666,048 B) | MTP on, 262,144 | 237 s |
+| c35_default_start | none | not tried (usable 22.234 < 22.4) | - | MTP off, 262,144, 305 blocks | 181 s |
+
+The budget branch behaves as computed: the raised budget gives exactly the missing blocks plus two.
+
+### 12-15 evening: Q&A re-read, and what an engine crash looks like to the evaluation client
+
+Q&A (33 comments, read 18:10): first-N-token buffering allowed (12-12); `--language-model-only` allowed, hidden eval
+is text only (12-14); a time-limit failure stops the run before SLO is judged (12-14); no further detail on the
+environment. Another team's failure mail quoted the organizers' guide "--gpu-memory-utilization ... A100-40GB 기준
+상한 0.60" -> the container probably sees the whole 40 GB card and the 24 GiB limit is checked by measurement, so
+pool sizing on the evaluation card is bound by our budget, and v0.12.0 (budget 23.2) may have had the full context.
+
+Numbers from the three mails: 0.0352 with ~2 % unfinished (v0.11.0) and 0.036 with all finished (v0.12.1) give
+N/T = 0.0359, so v0.12.1 ended almost exactly at the limit; v0.12.0's mail came 81 min after the push ->
+T = about 90 min, N = about 190.
+
+The 86-book soak of cand35 was stopped by hand at 215/516 (0 errors, no crash, 1.5 h) to run this first.
+
+`c18_p20_shuf_k1` (v0.12.1 image, 20 shuffled books, real rate): **engine crash after 19 min**
+(CUBLAS_STATUS_EXECUTION_FAILED / illegal memory access, the Xid 31 family, fourth scenario-deterministic hit for
+the MTP-off engine). What the public client recorded:
+
+| requests | client errors | empty outputs (score 0) | reported accuracy |
+|---|---|---|---|
+| 120 | **0** | **58** (all requests in flight at the crash) | 0.4352 |
+
+A request whose stream ends after the HTTP 200 line has `error = None` and an empty output. So an engine crash
+after the last arrival is reported as "no errors, all requests completed, N % below the per-request floor" - the
+exact wording of the v0.12.0 mail (8 %). Three explanations of that mail are now on the table:
+(A) long books refused with HTTP 400 - the public client counts those as errors, which the mail excludes;
+(B) MTP-path accuracy loss seen only on the evaluation card - no local support (1 of 516);
+(C) **engine crash late in the run** - fits the mail word for word, and the crash is reproducible here.
+(C) makes the crash the first thing to fix. Known to avoid it: `CUDA_LAUNCH_BLOCKING=1` (98 min) and
+`AISC_COW_DIAG=phase` (synchronize around steps that copy state blocks; 47 min where the crash was deterministic
+at 18 min). Test running: `c35off_phase_p20_shuf_k1` (cand35 default path + `AISC_COW_DIAG=phase`, same scenario).
+
+Short answers and TPOT: the blank answers (4-5 tokens, one third of the requests) had TPOT p50 44 ms / max 310 ms in
+the v0.12.0 image and p50 141 ms / max 324 ms in the v0.12.1 image (before its crash); with the 8-token first chunk
+(cand32+) they are 0.2-0.4 ms. If the baseline's value for such answers is small (unanswered Q&A question of
+12-02), this alone explains a large part of the 25-30 % SLO pass rate of the MTP-off submissions; none of the
+evaluated images had the first-chunk buffering.
+
+### 12-15 19:08 - 19:55: crash mitigation on the crashing scenario, and cand36
+
+`c35off_phase_p20_shuf_k1`: cand35 default path (MTP off, the engine configuration of v0.12.1 plus first chunk) with
+`-e AISC_COW_DIAG=phase`, the scenario in which cand18 had died after 19 min one hour earlier.
+
+| run | requests | errors | empty outputs | duration | req/s | TTFT ratio p50 / max | TPOT sum / next / blank p50 | peak |
+|---|---|---|---|---|---|---|---|---|
+| c18_p20_shuf_k1 (no sync) | 120 | 0 | 58 (crash at 19 min) | - | - | - | 67 / 90 / 141 ms | - |
+| c35off_phase_p20_shuf_k1 | 120 | 0 | 0 | 2793 s | 0.0430 | 4.0 / 9.1 | 57 / 60 / 0.3 ms | 22,366 MiB |
+| c34_p20_shuf_k1 (MTP on, fixed pool) | 120 | 0 | 0 | 2596 s | 0.0462 | 3.7 / 8.4 | 35 / 32 / 0.2 ms | 23,344 MiB |
+
+- No crash: 172 synchronized copy steps in 47 min. Second scenario in which the synchronization removes a
+  scenario-deterministic crash (d13 was the first). Outputs: 99 of 120 identical to the MTP-on run, none below 0.6x.
+- MTP gain on this workload is only 7.6 % in duration (2793 vs 2596 s); the evaluation ratio v0.12.0 / v0.12.1 is
+  1.23. With the long books refused the local ratio would be 2793 / 1955 = 1.43, with everything served 1.08; a run
+  cut short by a crash with 8 % of the requests still in flight lands in between. This favours (C) again.
+- SLO calibration (TTFT / size-aware solo estimate on the 3090; pass share if the real threshold is 1/s of 10 x
+  that estimate): MTP off s=1 100 %, s=2 58 %, s=4 43 %, s=8 23 %; MTP on s=2 60 %, s=4 37 %, s=8 22 %.
+  The 25 % of v0.12.1 needs s = 4-8 if this scenario resembled the hidden one. So neither engine is predicted to
+  pass the SLO on TTFT; MTP changes TPOT (halved) much more than TTFT.
+- Likely shape of the hidden workload (inference): about 190 requests in a 90-min limit at 23-28 s per request on the
+  A100, which is 2-3 x the cost per request of the sample mix on a faster card -> fewer requests per book than the
+  sample's six (for example two per book over ~90 books). The sample file itself says the real evaluation does
+  not use these multiple-choice questions as they are.
+
+cand36 (sha256:45c72b22…) = cand35 + `AISC_COPY_SYNC_DEFAULT=phase` (image default `AISC_COW_DIAG=phase`).
+Queue `val_c36.sh` -> results/val_c36.log: c36_p20_shuf_k1 (forced MTP path), c36_default_start,
+c36off_shuf40_k4 (MTP off, the scenario of the first three crashes), c36_all86_k3 (forced MTP path).
+
+### 12-15 19:57 - 20:50: cand36, forced MTP path on the shuffled 20-book run
+
+| run | requests | errors | empty outputs | duration | req/s | TTFT ratio max | TPOT mean / max | synchronized steps |
+|---|---|---|---|---|---|---|---|---|
+| c36_p20_shuf_k1 | 120 | 0 | 0 | 2583 s | 0.0465 | 8.4 | 25 / 185 ms | 215 |
+
+Same speed as cand34 without the synchronization (2596 s), so the mitigation costs nothing measurable.
+`c36_default_start`: default path starts with MTP off and the patch enabled, 182 s.
+
+### 12-15 22:00: cand37 = cand36 with the memory budget of the evaluated images
+
+cand37 (sha256:d1c9ba20…): `GPU_BUDGET_GIB` default 23.6 -> 23.2, `AISC_MTP_REQ_MAX_GIB` 23.3 -> 23.0. Reason: if the
+evaluation container sees the whole 40 GB card (organizers' guide text "A100-40GB 기준 상한 0.60"), the budget binds
+there; 23.6 leaves 0.4 GiB under the 24 GiB limit for the 0.48 GiB spike seen on 12-14, while 23.2 ran v0.12.0 and
+v0.12.1 without a memory failure and still gives about 269 MTP blocks (253 needed). No effect on the 3090.
+Queue `val_c37.sh` -> results/val_c37.log (after c36off_shuf40_k4): start-up paths A / B / default,
+`c37_h2_shuf_k2` (86 books, two requests per book, shuffled, k=2: the inferred shape of the hidden workload),
+`c37_all86_k3`.
+
+### 12-15 20:53 - 23:10: c36off_shuf40_k4 (MTP-off path with the synchronization, the scenario of the first crashes)
+
+| run | requests | errors | empty outputs | duration | TTFT ratio max | TPOT mean / max | synchronized steps | peak |
+|---|---|---|---|---|---|---|---|---|
+| c36off_shuf40_k4 | 240/240 | 0 | 0 | 8202 s | 9.3 | 40 / 454 ms | 440 | 23,289 MiB |
+
+cand18 (same engine configuration without the synchronization) died in this scenario after 17, 39 and 46 min; this
+ran 2.3 h. 203 of 240 outputs identical to the MTP-on run of the same scenario, none below 0.6x.
+With c35off_phase_p20_shuf_k1 and c36_p20_shuf_k1 the mitigation has now covered both engine paths.
+TPOT max 454 ms without MTP (181 ms with MTP in c34_shuf40_k4): the MTP-off path is the weaker one for TPOT.
+(A c36_all86_k3 run started by mistake after it - a 5 s poll lost the race against the queue's stop check - and was
+stopped after 19 min; `c37_stepA_start` then failed on the container name and is re-queued in val_c37a.sh.)
+
+### 12-16 00:00 - : ours vs plain vLLM settings on other workload shapes
+
+Question: is there a workload shape on which our scheduling / offload stack is slower than a plain server? Every
+validation so far used the sample's shape (100k-250k-token books, six requests per book).
+`scripts/bench_scaled.py` got `TRUNC_CHARS=n` (first n characters of every book).
+Arms: **ours** = cand37, forced MTP path. **plain** = cand37 with every AISC patch off except the host-resident
+embedding table, server arguments `--language-model-only --kv-cache-dtype fp8 --max-model-len 262144
+--max-num-batched-tokens 2176 --max-num-seqs 16 --max-cudagraph-capture-size 32` (the stock batching defaults did
+not become ready within 15 min on the 3090: plain_start_A), no host offload, no MTP.
+Local GPU clock during these runs: 450-1050 MHz of 2115 (SW thermal slowdown), so only the ratio between arms counts.
+
+| shape | arm | requests | errors | duration | req/s | TTFT p50 / p90 / max | TPOT sum p50 / next p50 |
+|---|---|---|---|---|---|---|---|
+| S2: 86 excerpts of ~30k tokens, 2 requests each, 0.3 req/s, shuffled | ours | 172 | 0 | 1598 s | 0.1077 | 769 / 1032 / 1109 s | 89 / 53 ms |
+| | plain | 172 | 0 | 2516 s | 0.0684 | 929 / 1773 / 2005 s | 250 / 431 ms |
+
+S2: ours is 1.57x faster and has a third of the TPOT; no pathology on medium prompts. (S1, 4k-token prompts, failed
+in the client's question generator for both arms and is re-queued without fill-in-the-blank questions.)
+cand37 start-up: path B (fixed pool 253 blocks, MTP on, 262144) 238 s; default path (MTP off) 182 s.
+
+## v0.13.0 = cand37, submitted 2026-12-16 01:54 KST
+
+Image `sha256:d1c9ba20…` pushed as `v0.13.0` (manifest `sha256:a4f22c9b…`, single platform, docker v2).
+Differences from the evaluated images (v0.12.0 MTP on / v0.12.1 MTP off):
+
+| change | why |
+|---|---|
+| device synchronised around engine steps that copy recurrent-state blocks (`AISC_COW_DIAG=phase`) | the engine crash of the shuffled runs (17–46 min without it, none in 43–137 min with it, both MTP paths); to the evaluation client such a crash is "0 errors, empty outputs" = the v0.12.0 verdict |
+| first 8 generated tokens sent as one chunk (`AISC_FIRST_CHUNK=8`) | 4–5-token answers had a TPOT of 44–141 ms (0.2–0.4 ms now); allowed in the Q&A of 12-12 |
+| MTP auto with a second sizing attempt (budget-bound card: resize; free-memory-bound card: fixed 253-block pool) | MTP on wherever the full 262,144-token context fits; else MTP off |
+| budget 23.2 GiB, second attempt at most 23.0 GiB | the value v0.12.0 / v0.12.1 ran with, without a memory failure |
+
+Pre-submission check of the second-attempt decision (code extracted from the image, fake trial logs): 40 GB card
+with a 240-block trial → `sized 0.5821 22.993`; 251 blocks → `sized 0.5769 22.787`; 215 blocks → no second attempt
+(23.46 GiB needed, MTP off); 3090 → `fixed 5073666048`. Image entrypoint identical to the repo file.
+
+Expectation: the crash and the short-answer TPOT are fixed; whether TTFT meets the SLO is not predicted by any
+local calibration (the thresholds and the hidden load are unknown).
