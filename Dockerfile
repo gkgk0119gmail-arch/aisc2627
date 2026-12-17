@@ -1,6 +1,10 @@
 FROM vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
 COPY aisc_patches /opt/aisc_patches
 RUN pip install --no-cache-dir --no-deps --no-build-isolation /opt/aisc_patches
+# CPU attention kernel for decode rows (AISC_CPUATTN): AVX2 + FMA only, as on the evaluation's EPYC 7543
+RUN gcc -O3 -mavx2 -mfma -shared -fPIC -pthread \
+      -o "$(python3 -c 'import aisc_patches, os; print(os.path.dirname(aisc_patches.__file__))')/libcpuattn.so" \
+      /opt/aisc_patches/aisc_patches/cpuattn.c -lm
 COPY entrypoint.sh /opt/submission/entrypoint.sh
 RUN chmod +x /opt/submission/entrypoint.sh
 # Build-time default for MTP speculative decoding (entrypoint reads AISC_MTP; cand3 image = 0, cand4 image = 1)
@@ -43,7 +47,26 @@ ENV AISC_HOST_WARM=${AISC_C12_DEFAULT}
 # Requests in flight at such a crash end with an empty stream, which the evaluation client scores as 0 accuracy.
 ARG AISC_COPY_SYNC_DEFAULT=0
 ENV AISC_COW_DIAG=${AISC_COPY_SYNC_DEFAULT}
+# cand38: windowed prefill attention for the middle of long prompts (AISC_ATTN_WIN_DEFAULT=<window tokens>, 0 = exact).
+# An approximation: see aisc_patches/attn_seg.py. The last 4096 prompt tokens and all decode steps stay dense.
+ARG AISC_ATTN_WIN_DEFAULT=0
+ENV AISC_ATTN_WIN=${AISC_ATTN_WIN_DEFAULT}
 # cand14: per-request TPOT budget in the scheduler (AISC_C14_DEFAULT=1)
 ARG AISC_C14_DEFAULT=0
 ENV AISC_TPOT_GUARD=${AISC_C14_DEFAULT}
+ARG AISC_CPUATTN_DEFAULT=
+ENV AISC_CPUATTN=${AISC_CPUATTN_DEFAULT}
+# cand40: selection of the prompt text before tokenization (AISC_PRUNE_DEFAULT=<share of a long prompt's middle part
+# that is kept>, 0 = off). Allowed by the organizers' Q&A answer of 2026-12-16 ("Pre-Layer-0 Token Pruning");
+# see aisc_patches/prune.py. Nothing inside the model is skipped.
+ARG AISC_PRUNE_DEFAULT=0
+ENV AISC_PRUNE=${AISC_PRUNE_DEFAULT}
+# cand40: repetition guard as a vLLM logits processor (AISC_LOOPGUARD_DEFAULT=1); see aisc_patches/loopguard.py
+ARG AISC_LOOPGUARD_DEFAULT=0
+ENV AISC_LOOPGUARD_ON=${AISC_LOOPGUARD_DEFAULT}
+# cand43: second look (AISC_RECHECK_DEFAULT=<gap>, 0 = off): when the first generated token of a request that was
+# answered from a selection of its prompt is a near tie (top-1 minus top-2 probability below the gap), the response
+# is generated from the complete original prompt instead; see aisc_patches/recheck.py.
+ARG AISC_RECHECK_DEFAULT=0
+ENV AISC_RECHECK=${AISC_RECHECK_DEFAULT}
 ENTRYPOINT ["/opt/submission/entrypoint.sh"]

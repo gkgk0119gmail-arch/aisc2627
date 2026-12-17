@@ -641,6 +641,52 @@ def _nct_sync():
     GPUModelRunner.update_requests = update_requests
 
 
+def _sched_time():
+    """AISC_SCHED_TIME=1 (measurement, default off): CPU time the engine spends in Scheduler.schedule() and
+    update_from_output() per step, including every scheduling patch above, against the step interval."""
+    import time
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    st = {"n": 0, "s": 0.0, "u": 0.0, "t0": None, "run": 0, "wait": 0, "dec_only": 0, "s_dec": 0.0}
+    orig_s, orig_u = Scheduler.schedule, Scheduler.update_from_output
+
+    def schedule(self, *a, **kw):
+        t = time.perf_counter()
+        out = orig_s(self, *a, **kw)
+        dt = time.perf_counter() - t
+        st["n"] += 1
+        st["s"] += dt
+        st["run"] += len(self.running)
+        st["wait"] += len(self.waiting)
+        try:
+            tok = out.num_scheduled_tokens
+            if tok and max(tok.values()) <= 8:
+                st["dec_only"] += 1
+                st["s_dec"] += dt
+        except Exception:  # noqa: BLE001
+            pass
+        if st["t0"] is None:
+            st["t0"] = t
+        if st["n"] % 2000 == 0:
+            n = 2000.0
+            _log("sched_time: %d steps: schedule %.2f ms/step (decode-only steps: %d, %.2f ms), update %.2f ms/step, "
+                 "step interval %.1f ms, running %.1f, waiting %.1f", st["n"], st["s"] / n * 1e3, st["dec_only"],
+                 st["s_dec"] / max(st["dec_only"], 1) * 1e3, st["u"] / n * 1e3, (t - st["t0"]) / n * 1e3,
+                 st["run"] / n, st["wait"] / n)
+            st.update(s=0.0, u=0.0, t0=t, run=0, wait=0, dec_only=0, s_dec=0.0)
+        return out
+
+    def update_from_output(self, *a, **kw):
+        t = time.perf_counter()
+        try:
+            return orig_u(self, *a, **kw)
+        finally:
+            st["u"] += time.perf_counter() - t
+
+    Scheduler.schedule = schedule
+    Scheduler.update_from_output = update_from_output
+
+
 def register():
     global _done
     if _done:
@@ -719,6 +765,12 @@ def register():
         from . import tokreuse
         tokreuse.enable()
         _log("patch enabled: AISC_TOK_REUSE")
+    if float(os.environ.get("AISC_PRUNE", "0") or 0) > 0:  # after tokreuse: the selected text is what gets tokenized
+        from . import prune
+        prune.enable(_log)
+        if float(os.environ.get("AISC_RECHECK", "0") or 0) > 0:  # near-tie answers: second look with the full prompt
+            from . import recheck
+            recheck.enable(_log)
     if os.environ.get("AISC_ATTN_I8") == "1":  # experimental, not shipped; before attn_seg so that one wraps it
         from . import attn_i8
         attn_i8.enable()
@@ -765,3 +817,18 @@ def register():
     if cap > 0:
         _decode_cap(cap)
         _log("patch enabled: AISC_DECODE_CAP=%d", cap)
+    if int(os.environ.get("AISC_MIX", "0") or 0) > 0 or os.environ.get("AISC_MIX_LOG"):  # experimental (scheduling only)
+        from . import mixstep
+        mixstep.enable(_log)
+    if os.environ.get("AISC_CPUATTN", "") in ("verify", "on"):  # experimental: decode rows attend on the CPU
+        try:
+            from . import cpuattn
+            cpuattn.enable(_log)
+        except Exception as e:  # noqa: BLE001
+            _log("AISC_CPUATTN not applied: %r", e)
+    if os.environ.get("AISC_SCHED_TIME") == "1":  # measurement only; last, so that it times every scheduling patch
+        try:
+            _sched_time()
+            _log("patch enabled: AISC_SCHED_TIME")
+        except Exception as e:  # noqa: BLE001
+            _log("AISC_SCHED_TIME not applied: %r", e)

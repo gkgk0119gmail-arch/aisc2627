@@ -13,6 +13,12 @@ set -euo pipefail
 #  - gated urgency admission (AISC_SJF=1, plugin): arrival order normally; when >= AISC_SJF_BOOKS different cold
 #    books are waiting, the cold books are admitted most-urgent (wait / cold tokens) first
 # Any arguments passed to the container replace DEFAULT_ARGS (used for local experiments).
+# cand40: repetition guard (aisc_patches/loopguard.py; a token that would repeat a 32-token passage of the request's
+# own output is excluded, same rule for every request - allowed by the organizers' answer of 2026-12-16). Passed
+# through VLLM_EXTRA_ARGS because every start path of this script (MTP trial, fixed pool, default) appends it.
+if [[ ${AISC_LOOPGUARD_ON:-0} == 1 && ${VLLM_EXTRA_ARGS:-} != *logits-processors* ]]; then
+  export VLLM_EXTRA_ARGS="${VLLM_EXTRA_ARGS:-} --logits-processors=aisc_patches.loopguard:LoopGuard"
+fi
 export AISC_EMBED_UVA=${AISC_EMBED_UVA:-1}
 export AISC_FORCE_PSI=${AISC_FORCE_PSI:-1}
 AISC_MTP=${AISC_MTP:-1}  # 1, 0 or auto (see "MTP auto" below)
@@ -123,7 +129,9 @@ DEFAULT_ARGS=(
 # (cand13 locally: TPOT max 357 ms at PSI 2, 299 ms at PSI 3 with equal throughput) -> 3
 PSI_MTP=${AISC_PSI_MTP:-2}
 PSI_NOMTP=${AISC_PSI_NOMTP:-3}
-MTP_ARGS=(--speculative-config '{"method":"mtp","num_speculative_tokens":1}')
+# AISC_MTP_K = draft length of the MTP head (1 = validated since v0.4.0; 2 - 3 give 2.1 - 2.4 accepted tokens per
+# step against 1.74, measured 12-09)
+MTP_ARGS=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${AISC_MTP_K:-1}}")
 if [[ $AISC_MTP == 1 ]]; then
   DEFAULT_ARGS+=("${MTP_ARGS[@]}")
 fi
@@ -302,7 +310,7 @@ if [[ $USE_DEFAULT == 1 ]]; then
   if [[ $AISC_MTP == 1 ]]; then set -- "$@" --prefill-schedule-interval "$PSI_MTP"
   else set -- "$@" --prefill-schedule-interval "$PSI_NOMTP"; fi
 fi
-echo "[entrypoint] gpu_memory_utilization=$GPU_UTIL AISC_EMBED_UVA=$AISC_EMBED_UVA AISC_FORCE_PSI=$AISC_FORCE_PSI AISC_MTP=$AISC_MTP AISC_SJF=$AISC_SJF/$AISC_SJF_BOOKS ATTN_BF16=$AISC_ATTN_BF16 DCE=$AISC_DCE/$AISC_DCE_L31 TOK_REUSE=$AISC_TOK_REUSE EDF=$AISC_EDF/cap$AISC_EDF_CAP MTP_TAIL=$AISC_DCE_MTP_TAIL PMU=$AISC_PMU FINE_HITS=$AISC_FINE_HITS DETOK_SUFFIX=$AISC_DETOK_SUFFIX PRE_CKPT=$AISC_PRE_CKPT HOST_KV=${KV_OFFLOAD_GIB}GiB HOST_WARM=$AISC_HOST_WARM TPOT_GUARD=$AISC_TPOT_GUARD args: $* ${VLLM_EXTRA_ARGS:-}"
+echo "[entrypoint] gpu_memory_utilization=$GPU_UTIL AISC_EMBED_UVA=$AISC_EMBED_UVA AISC_FORCE_PSI=$AISC_FORCE_PSI AISC_MTP=$AISC_MTP AISC_SJF=$AISC_SJF/$AISC_SJF_BOOKS ATTN_BF16=$AISC_ATTN_BF16 DCE=$AISC_DCE/$AISC_DCE_L31 TOK_REUSE=$AISC_TOK_REUSE EDF=$AISC_EDF/cap$AISC_EDF_CAP MTP_TAIL=$AISC_DCE_MTP_TAIL PMU=$AISC_PMU FINE_HITS=$AISC_FINE_HITS DETOK_SUFFIX=$AISC_DETOK_SUFFIX PRE_CKPT=$AISC_PRE_CKPT HOST_KV=${KV_OFFLOAD_GIB}GiB HOST_WARM=$AISC_HOST_WARM TPOT_GUARD=$AISC_TPOT_GUARD PRUNE=${AISC_PRUNE:-0} LOOPGUARD=${AISC_LOOPGUARD_ON:-0} args: $* ${VLLM_EXTRA_ARGS:-}"
 # shellcheck disable=SC2086
 exec vllm serve "${MODEL_PATH:-/model}" \
   --served-model-name "${SERVED_MODEL_NAME:-submission}" \

@@ -3,3 +3,4 @@ results/
 *.log
 .env
 __pycache__/
+*.so

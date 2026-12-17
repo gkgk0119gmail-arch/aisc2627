@@ -13,12 +13,20 @@ Environment variables (all optional; defaults reproduce the official sample exac
   BURST=n        send the first n requests at t=0 (queue build-up), rest Poisson
   TRUNC_CHARS=n  keep only the first n characters of every book (other prompt-length regimes than the sample's
                  100k-250k tokens; the summary gold then no longer matches, compare latency and outputs only)
+  ONLY=kind,..   send only the requests of these kinds (en_sum, en_sum_next, en_sum_blank); the questions are
+                 generated as usual first, so ids, prompts and golds equal those of the full scenario
+  CLIENT_TIMEOUT=s  per-request client timeout in seconds instead of the official 3600 (use 3600 x TIME_SCALE when
+                 a stretched run stands for the evaluation, whose clock runs TIME_SCALE times faster for the server)
 usage (from the 2627/ repo root): bench_scaled.py <bench.py args>"""
 import os, random, sys
 sys.path.insert(0, "client")
 import bench
 
 k = float(os.environ.get("TIME_SCALE", "1"))
+if os.environ.get("CLIENT_TIMEOUT"):
+    _ct = bench.aiohttp.ClientTimeout
+    _total = float(os.environ["CLIENT_TIMEOUT"])
+    bench.aiohttp.ClientTimeout = lambda *a, **kw: _ct(*a, **{**kw, "total": _total})
 bench.RATE_RPS = float(os.environ.get("RATE", bench.RATE_RPS)) / k
 if os.environ.get("BOOKS"):
     bench.BOOK_IDS = [int(x) for x in os.environ["BOOKS"].split(",")]
@@ -44,6 +52,13 @@ _orig_build = bench.build_requests
 
 def build_requests(tokenizer, seed):
     reqs = _orig_build(tokenizer, seed)
+    if os.environ.get("ONLY"):
+        kinds = set(os.environ["ONLY"].split(","))
+        t0 = None
+        kept = [r for r in reqs if r["kind"] in kinds]
+        for i, r in enumerate(kept):                      # keep the drawn gaps of the first len(kept) arrivals
+            r["offset"] = reqs[i]["offset"]
+        reqs = kept
     if ORDER == "interleave":
         by_book = {}
         for r in reqs:

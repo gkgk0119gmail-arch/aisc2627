@@ -77,6 +77,20 @@ def units(n):
     return k + BETA * k * k
 
 
+# With windowed prefill attention (AISC_ATTN_WIN, attn_seg.py) our own prefill no longer follows the quadratic
+# shape, while the limit still does (10 x the baseline's dense solo run). The deadline keeps units(); the scale is
+# measured, and our own prefill time is estimated, with the cost we actually pay:
+_WIN_K = (int(os.environ.get("AISC_ATTN_WIN", "0") or 0) + int(os.environ.get("AISC_ATTN_WIN_HEAD", "1024")) + 1088) / 1000.0
+_WIN_ON = int(os.environ.get("AISC_ATTN_WIN", "0") or 0) > 0
+
+
+def units_act(n):
+    k = n / 1000.0
+    if not _WIN_ON or k <= _WIN_K:
+        return k + BETA * k * k
+    return k + BETA * (2.0 * _WIN_K * k - _WIN_K * _WIN_K)
+
+
 def enable(_log):
     from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.request import RequestStatus
@@ -111,6 +125,21 @@ def enable(_log):
             r._aisc_book = b
         return b
 
+    def s_of(r):
+        # Deadline factor of this request: S, or the one the request carries (recheck.py: a second look at a
+        # complete prompt has the limit of that prompt from the first arrival, far inside S x its solo time).
+        v = getattr(r, "_aisc_s", None)
+        if v is None:
+            v = S
+            try:
+                ea = r.sampling_params.extra_args
+                if ea and "aisc_edf_s" in ea:
+                    v = min(S, max(0.5, float(ea["aisc_edf_s"])))
+            except Exception:  # noqa: BLE001
+                v = S
+            r._aisc_s = v
+        return v
+
     def mark_warm(r):
         n = r.num_prompt_tokens
         if n < 20000:
@@ -142,7 +171,7 @@ def enable(_log):
             if done:
                 st[2] = True
                 if r.num_prompt_tokens - st[1] >= 20000 and now > st[0]:
-                    s = (now - st[0]) / (units(r.num_prompt_tokens) - units(st[1]))
+                    s = (now - st[0]) / (units_act(r.num_prompt_tokens) - units_act(st[1]))
                     sm = state["samples"]
                     sm.append(s)
                     del sm[:-5]
@@ -190,9 +219,9 @@ def enable(_log):
                 continue
             r = head[i]
             u = units(r.num_prompt_tokens)
-            d = scale * u
+            d = s_of(r) * state["scale"] * u
             if cap > 0:
-                d = min(d, max(cap - state["scale"] * u, 0.0))
+                d = min(d, max(cap - state["scale"] * units_act(r.num_prompt_tokens), 0.0))
             d += r.arrival_time
             dl_req[i] = d
             b = book_of(r)
@@ -234,7 +263,7 @@ def enable(_log):
                         e[1] = now
                     elif e is not None:
                         e[1] = now
-                    solo = state["scale"] * units(r.num_prompt_tokens)
+                    solo = state["scale"] * units_act(r.num_prompt_tokens)
                     stop = ((e is not None and e[0] >= max(5.0, hold_frac * solo))
                             or any(dl_req[i] <= now for i in rest))
                     if stop and cand:
@@ -263,7 +292,11 @@ def enable(_log):
                 if state["n_on"] <= 20 or state["n_on"] % 50 == 0:
                     _log("edf: deadline order ON (%d cold books waiting, activation #%d, scale %.3f s/unit)",
                          len(deadline), state["n_on"], state["scale"])
-        if not on and not warm_slots:
+        # Second looks (recheck.py): a complete prompt is by far the longest job here and its limit is far away in
+        # seconds, while a request behind it may have a limit of a minute or two. Until its own deadline it stays
+        # behind everything else that waits; from then on it goes ahead of the cold books.
+        sl_slots = {i for i in slots if not cached[i] and s_of(head[i]) < S}
+        if not on and not warm_slots and not sl_slots:
             return orig_reorder(self)
 
         def key(i):
@@ -271,6 +304,8 @@ def enable(_log):
                 return (0, -cached[i], 0.0, i)  # cached prefix first, deepest first (as upstream)
             if i in warm_slots:
                 return (1, 0, head[i].arrival_time, i)  # then books with a host copy that fit now
+            if i in sl_slots:
+                return (2, 0, dl_req[i], i) if dl_req[i] <= now else (4, 0, 0.0, i)
             # then cold books: by deadline above the gate, in arrival order below it
             return (3, 0, deadline[book_of(head[i])] if on else 0.0, i)
 
@@ -349,3 +384,77 @@ def enable(_log):
             return orig_reorder(self)
 
     Scheduler._reorder_waiting_by_cached_prefix = safe_reorder
+
+    # While a second look prefills, other requests must not wait for the whole of it (prefill is serial: the
+    # request first in the running list takes the step's token budget; c44_h2_k2.9: summaries up to 5.7 x their
+    # solo estimate against 1.9 x without second looks). Upstream's long_prefill_token_threshold caps the prefill
+    # tokens of one request per step, so with the cap at one block a second request gets the other half of the
+    # 2176-token step. The cap is set only on steps where a second look is prefilling and another request is
+    # prefilling too or waits; with only waiting requests it is a probe every SL_PROBE steps (a waiting request
+    # that has no room would otherwise halve the second look for nothing).
+    sl_chunk = int(os.environ.get("AISC_RECHECK_CHUNK", "1088"))
+    sl_probe = int(os.environ.get("AISC_RECHECK_PROBE", "5"))
+    orig_schedule = Scheduler.schedule
+    sl = {"thr0": None, "broken": False, "skip": 0, "n_cap": 0, "n_probe": 0, "n_hit": 0}
+
+    def _others_prefilling(self):
+        # (a second look is prefilling, another request prefills behind it in the running order, any other
+        # request is prefilling). A request ahead of the second look takes the budget first and needs no cap.
+        seen_sl = behind = other = False
+        for r in self.running:
+            if r.num_computed_tokens < r.num_prompt_tokens:
+                if s_of(r) < S:
+                    seen_sl = True
+                else:
+                    other = True
+                    if seen_sl:
+                        behind = True
+        return seen_sl, behind, other
+
+    def schedule(self, *a, **kw):
+        probe = False
+        if sl_chunk > 0 and not sl["broken"]:
+            try:
+                cfg = self.scheduler_config
+                if sl["thr0"] is None:
+                    sl["thr0"] = cfg.long_prefill_token_threshold
+                want = sl["thr0"]
+                seen_sl, behind, other = _others_prefilling(self)
+                if seen_sl:
+                    if behind:
+                        want = sl_chunk
+                    elif not other and len(self.waiting) > 0:
+                        if sl["skip"] > 0:
+                            sl["skip"] -= 1
+                        else:
+                            want = sl_chunk
+                            probe = True
+                if want != sl["thr0"]:
+                    sl["n_cap"] += 1
+                    if sl["n_cap"] in (1, 100, 1000, 10000, 100000):
+                        _log("edf: second look shares the prefill step (#%d; probes %d, admitted on a probe %d)",
+                             sl["n_cap"], sl["n_probe"], sl["n_hit"])
+                if cfg.long_prefill_token_threshold != want:
+                    cfg.long_prefill_token_threshold = want
+            except Exception as e:  # noqa: BLE001
+                sl["broken"] = True
+                probe = False
+                _log("edf: second-look step sharing disabled after error %r", e)
+                try:
+                    if sl["thr0"] is not None:
+                        self.scheduler_config.long_prefill_token_threshold = sl["thr0"]
+                except Exception:  # noqa: BLE001
+                    pass
+        out = orig_schedule(self, *a, **kw)
+        if probe:
+            try:
+                sl["n_probe"] += 1
+                if _others_prefilling(self)[2]:
+                    sl["n_hit"] += 1
+                else:
+                    sl["skip"] = max(0, sl_probe - 1)
+            except Exception:  # noqa: BLE001
+                sl["broken"] = True
+        return out
+
+    Scheduler.schedule = schedule

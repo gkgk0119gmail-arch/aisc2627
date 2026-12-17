@@ -1879,3 +1879,1150 @@ with a 240-block trial → `sized 0.5821 22.993`; 251 blocks → `sized 0.5769 2
 
 Expectation: the crash and the short-answer TPOT are fixed; whether TTFT meets the SLO is not predicted by any
 local calibration (the thresholds and the hidden load are unknown).
+
+## 2026-12-16 02:00 - 03:40: why the evaluated runs fail the SLO; windowed prefill attention (rejected as tested)
+
+**Decomposition of the evaluated runs** (inference). v0.12.1 (MTP off) 0.036 req/s and v0.12.0 (MTP on) 0.0443 req/s
+at N ≈ 190 give 5300 s and 4300 s. MTP changes only the number of decode steps (1.74 tokens per step), so the
+decode-only steps cost about 2350 s without MTP and 1350 s with it, and everything else about 2950 s. The local
+run of the same shape agrees with the expected hardware ratios: `shape_s3_ours` (cand37 forced MTP, 30 books x
+[1 summary + 1 next], shuffled, 0.1 req/s) took 3870 s = 129 s per book (about 106 s prefill + 23 s decode-only),
+against 45 s per book in the evaluation if it has ~95 books (31 s + 14 s: prefill 3.4 x, decode 1.6 x faster).
+In that local run only 52 % of the requests are within 10 x the size-aware solo estimate.
+
+`scratchpad/sim_eval.py` (single server, earliest deadline first, 95 books x 2 requests, thresholds = 10 x theta x
+our prefill time): the 25 % of v0.12.1 corresponds to theta 1.3 - 2; at that calibration the MTP-on run passes
+37 - 44 % of the requests, and every request passes only with prefill / 1.7 - 2 and decode-only time / 2.5 - 4.
+
+**Second reading, not excluded:** v0.12.0's mail named only the accuracy failure and said "rather than a load /
+resource problem". If the arrival rate is ~0.045 req/s instead of 0.1 (190 requests over ~4200 s), the MTP-on run
+keeps up (lag < 100 s) and passes the SLO, while the MTP-off run falls behind by 0.26 s per second and passes its
+first ~25 % — the same numbers. The v0.13.0 result (MTP on, crash fixed) separates the two readings.
+
+**Windowed prefill attention** (`AISC_ATTN_WIN`, `attn_seg.py`): a prefill chunk that ends >= 4096 tokens before
+the end of its prompt attends to the first 1024 tokens and the 16384 tokens before it; all K/V stored; question
+tail and decode dense. Rules: attention backends and KV management are allowed subject to the accuracy criteria,
+and the organizers did not prohibit another team's block-sparse prefill question (12-04 / 12-07).
+
+| run | duration | req/s | TTFT mean / max | TTFT ratio > 10 x | mean score (ratio to exact) | below 0.6 x exact |
+|---|---|---|---|---|---|---|
+| `shape_s3_ours` (exact) | 3870 s | 0.0155 | 1246 / 3458 s | 29 of 60 | 0.6425 | - |
+| `shape_s3_win16` | 2849 s | 0.0211 | 925 / 2436 s | 6 of 60 | 0.6367 (0.991; summaries 0.955) | **3 of 60** |
+
+- 29 % of the context tokens attended, prefill about 1.47 x faster, the run 1.36 x.
+- Accuracy: two summaries fall into a repetition loop (`en_sum/19/0` 0.057 vs 0.315, `en_sum/40/0` 0.166 vs 0.388)
+  and one next-question flips (`en_sum_next/8/0`, 255k tokens). 5 % of the requests below the per-request floor:
+  **not usable as tested.** A wider window gives less (about 1.2 x at 30k) for an unknown remainder of the risk.
+- `AISC_SCHED_TIME=1`: Scheduler.schedule() costs 0.5 - 0.9 ms per step with 4 - 35 requests waiting, i.e. about
+  1 % of a 60 ms decode step: the scheduling patches are not a CPU bottleneck.
+- Step count of that run: 14000 steps, about 11450 of them decode-only (one summary decoding, c ≈ 1.1) = ~690 s.
+  Decode-only time shrinks only with tokens per step or summaries per step, not with mixing (12-07/08 result).
+
+Next: MTP draft length 2 and 3 on the same scenario (`shape_s3_k2`, `shape_s3_k3`; `AISC_MTP_K` in the entrypoint).
+
+**`shape_s3_k2` (03:30 - 04:40) did not test draft length 2.** With `AISC_MTP_K=2` the MTP trial gives 205 blocks
+for 208,896 tokens (13 blocks besides the tokens, 10 at K = 1; held 16.97 GiB against 16.78), the full context needs
+256 blocks = 4.78 GiB, the local card allows 4.59 → the entrypoint started without MTP. So the run is the MTP-off
+arm of the scenario: 4074 s against 3870 s with MTP (5 % here, 23 % in the evaluation, where prefill is ~3.4 x
+faster and decode only ~1.6 x), answers 29 of 29 identical, and **2 client timeouts** (both requests of the
+255k-token book waited past 3600 s; a local overload artefact, the same book got its first token after 3458 s in
+the MTP-on run). Draft length 2 on the evaluation card would need 256 of the ~260 - 269 blocks expected there:
+too close to plan on. `shape_s3_k3` cancelled.
+
+**`shape_s3_win32` (04:43 - 05:37): window 30000.** 3042 s (1.27 x the exact run), 44.8 % of the context tokens
+attended, mean score ratio 0.991 (summaries 0.954), and again 3 of 60 below 0.6 x the exact score: `en_sum/19/0`
+loops as with 16k (0.060 vs 0.315), `en_sum/14/0` loops (0.083 vs 0.429), `en_sum_next/8/0` flips as with 16k.
+**Windowed prefill attention is rejected**: both sizes break the per-request floor on ~5 % of the requests, and a
+wider window has almost no gain left. The code stays in `attn_seg.py`, default off (`AISC_ATTN_WIN=0`).
+
+## 2026-12-16 05:42 - 08:29: local emulation of the evaluated run shape with cand37 (`c37_h2_emul_k2.9`)
+
+cand37 (= v0.13.0) with MTP forced on, 86 books x [1 summary + 1 next], shuffled, arrival times stretched by 2.9
+(`TIME_SCALE=2.9`, the measured local / eval time ratio per book), `AISC_EDF_CAP=7830`, client timeout 10440 s.
+
+- 172 / 172 requests, 0 errors, no non-200, 9798 s (0.0176 req/s; 0.0509 req/s in eval time), accuracy 0.6448,
+  TTFT mean / max 2897 / 6574 s, TPOT mean / max 51 / 191 ms (worst 3.4x solo), server peak 23,284 MiB.
+- Share of requests with TTFT <= X x the local solo estimate: 3x 7.0 %, 4x 8.1 %, 5x 12.8 %, 6x 15.1 %, 8x 18.0 %,
+  10x 20.3 %, 13x 25.6 %, 15x 26.2 %, 20x 37.2 %.
+- Reading: if the hidden arrival rate is 0.1 req/s, v0.13.0 passes the TTFT SLO for about 20 - 37 % of the requests
+  (threshold slack 1 - 2x), at the lower end of the queue simulator's 37 - 44 %. Under the slower-arrival reading the
+  emulation says nothing (the scale factor assumes the 0.1 req/s reading). The v0.13.0 mail decides.
+
+## 2026-12-16 08:20: mixed steps (`AISC_MIX`, `aisc_patches/mixstep.py`, default off), dev39
+
+Idea: a decode step reads the weights once whatever its batch is; with the shipped cadence (2176-token chunk on every
+2nd step) a summary gets ~2 decode steps per ~2 s while the next book prefills, so most of its ~500 steps run later
+as decode-only steps (local s3 shape: 11,450 of 14,000 steps; evaluated runs: ~1350 s of 4300 s with MTP). With
+`AISC_MIX=N`, while any running request decodes, every step carries a prefill chunk of N tokens per decoder (no
+prefill interval), so decode steps ride on prefill work. 12-07/08 "mixing does not help" was measured with 2176-token
+chunks only; the sub-block cap of the very first runs (`v2_cap512_s3`, 2.3 s per step) was never root-caused.
+Expected: attention of a 272-token chunk costs ~15 % more per token than the BF16 path at 2176 (it uses the stock FP8
+kernel below `AISC_ATTN_MIN_Q`), i.e. ~8 % of the prefill; the decode-only time saved is 18 % locally and up to 31 %
+on the eval card. Queue: `mix_b8_base`, `mix_b8_m272`, `mix_b8_m544` (books 1,3,4,7,12,18,19,5 x [summary + next],
+shuffled, 0.1 req/s, forced MTP, per-class step times logged by the patch).
+
+## 2026-12-16 09:03: v0.13.0 result mail — evaluation failed on the latency SLO only
+
+Mail (09:03 KST): status failed, 0.0415 req/s. "All requests completed without errors, the per-request and the mean
+accuracy criteria both passed, but only about 54 % of the requests passed the latency SLO (first-token delay)."
+First evaluated run with no error and both accuracy criteria met.
+
+- Rate: 0.0415 req/s (v0.12.0 with MTP: 0.0443, v0.12.1 without: 0.036) -> MTP was on at the eval card; ~6 % below
+  v0.12.0, the likely price of the device syncs around the state-copy steps. With N ≈ 190 the run took ≈ 4580 s.
+- Reading B ("arrival ≈ 0.045 req/s, MTP on keeps up") is dead: the server was capacity-bound and 46 % failed.
+- Calibration of the threshold slack: the queue simulator (`sim_eval.py`, P 3228 s + D 1350 s) gives 54 % at
+  theta ≈ 2.8 - 2.9 (10 x baseline solo TTFT ≈ 28 x our own solo prefill time), not 1.3 - 2 as fitted on v0.12.1's
+  25 % (that run probably also lost short answers on TPOT, fixed since by the first-chunk buffering). The local
+  emulation reaches 54 % at 26.9 x the local solo estimate, the same slack.
+- What a full pass needs at theta 2.8 (simulator, shuffle / book-shuffle order): decode-only time / 2 (W 3940 s):
+  73 - 85 %; decode-only time gone (W 3280 s): 95 - 100 %; prefill / 1.2 + decode-only / 3 (W 3180 s): 97 - 100 %.
+  Target: total work ≲ 3200 s, i.e. ~1.4 x the present capacity (was believed to be 1.7 - 2 x).
+- Consequence: the decode-only time (≈ 1350 s of 4580 s) is the whole gap. Mixed steps (`AISC_MIX`) are the
+  direct attack; first run `mix_b8_m272_v1` was 51 % slower than the baseline (988 s vs 655 s) because the tokens a
+  small chunk leaves over in the step budget admitted more cold books (1.41 M tokens prefilled instead of 0.87 M,
+  prefix cache hit rate 50 % -> 13 %). Fixed by setting the step budget to decoders' tokens + one chunk; rerunning.
+
+## 2026-12-16 09:20 - 10:55: mixed steps measured — no gain on the local card (not adopted)
+
+Books 1,3,4,7,12,18,19,5 x [summary + next], shuffled, 0.1 req/s, forced MTP, dev39.
+
+| run | duration | mix steps (ms/step, tokens/step) | decode-only steps logged | prefix hit rate | next answers identical to base |
+|---|---|---|---|---|---|
+| `mix_b8_base` (shipped cadence) | 655 s | - | 2420 | 49.9 % | - |
+| `mix_b8_m272_v1` (bug: full step budget) | 988 s | 1318 (360, ~590) | 1380 | 13.2 % | 7 / 8 |
+| `mix_b8_m272_v2` (bug: chunk 0, 1 token per step) | stopped after 57 min | - | - | - | - |
+| `mix_b8_m272` | 693 s (+6 %) | 1730 (205, 272) | 1144 | 49.9 % | 8 / 8 |
+| `mix_b8_m544` | 635 s (-3 %) | 920 (347, 540) | 1034 | 49.9 % | 7 / 8 |
+
+- Bugs on the way: (v1) the tokens a small chunk leaves in the step budget admitted more cold books (four prefills
+  side by side, 1.41 M tokens prefilled instead of 0.87 M); fixed by a step budget of decoders' tokens + one chunk.
+  (v2) `_mamba_block_aligned_split` was asked before the chunk limit was set and returned 0 for a chunk inside a
+  block, so the prefill advanced one token per step.
+- Result: prefill in 272-token mixed steps costs 0.75 ms per token against 0.60 at 2176 (+25 %), in 544-token steps
+  0.65 (+8 %); that eats what the ~1300 saved decode-only steps (56 ms each) give. Per ride the gain is ~15 ms (272)
+  to ~29 ms (544) of a 56 ms decode step: the decoder's own attention over its 120k context, the MTP head and the LM
+  head are not shared, and the small chunk loses the BF16 attention path (< `AISC_ATTN_MIN_Q`). Same conclusion as
+  12-07/08 from the other side: mixing moves decode steps, it does not make the step cheaper.
+- `en_sum_next/7/0` flipped to the same different answer (16 tokens, score 0.1 instead of 1.0) in v1 and in m544 but
+  not in m272: an exact change of chunk boundaries changes the BF16 numerics and re-rolls near-ties. v0.13.0's chunk
+  boundaries are the ones known to pass both accuracy criteria at the evaluation; any change of chunking puts that at
+  risk again. Reason enough not to ship a chunking change for a gain inside the noise.
+- Also re-read from 12-08: backfilling / pairing by admission order is dead (a fitting cold book exists in <= 1.5 %
+  of the blocked steps). Pair statistics for the 86 books: a random pair fits a 253 / 260 / 269-block pool in
+  50 / 54 / 58 % of the cases, a triple in 4 - 8 %.
+
+Simulator note: a slower-arrival model (0.045 - 0.06 req/s, theta 1 - 1.5) fits the 54 % as well as (0.1 req/s,
+theta 2.8); v0.12.1's 25 % cannot discriminate (that run also lost short answers on TPOT). In every model that fits,
+a full pass needs total work of about 3200 - 3800 s against 4580 s now, i.e. 1.2 - 1.4 x.
+
+Next: `dec_ctx_probe` (solo summaries of books 18, 5, 8 = 83k / 145k / 255k tokens): decode step time against
+context length, to see how much of a decode step is the attention over the long FP8 context (a kernel that could be
+made cheaper) and how much is the weight read (which cannot).
+
+## 2026-12-16 11:00 - 11:30: what a decode step is made of; exact options left (none that closes the gap)
+
+`dec_ctx_probe` (dev39, forced MTP, solo summaries, decode-only steps with one request, local 3090):
+context 255k tokens: 51.8 - 55.7 ms per step; context 145k: 48.4 - 50.8 ms. Slope ≈ 0.035 ms per 1k context tokens,
+so ~44 ms of a ~52 ms step do not depend on the context: the step is the weight read (15.5 GiB main layers + the LM
+head twice with MTP), not the attention over the long FP8 context (4 - 8 ms). A cheaper decode attention kernel
+would save <= 10 - 15 % of the decode-only time. Not worth a kernel.
+
+Natural noise of the per-request accuracy floor (all ordered pairs of 19 exact runs on the same prompts):
+summary below 0.6 x the other run in 0.81 % of 12,556 pairs, next-sentence in 0.31 % of 22,034, blank 0 %.
+Windowed attention against the same exact runs: summaries 9.7 % (16k) / 6.4 % (30k), next 2.2 %. The window is
+8 - 12 x the natural rate -> rejected for good. (Natural rate x 95 + 95 requests ≈ 1 expected event per evaluated
+run against a reference with different numerics; v0.13.0 passed both criteria at the evaluation.)
+
+CPU-side decode (README: "CPU offload (weights, KV cache to host memory) is allowed") checked as the only idea that
+would take the decode-only time off the GPU: fp32 matmuls over 8 layers' worth of weights with PyTorch on the local
+Xeon Silver 4416+ (20 cores): 322 - 333 ms per 32-layer step at batch 1 (84 GB/s), worse per step at batch 2 - 8.
+A summary needs ~500 steps (with MTP) -> > 150 s per summary against one arriving every ~34 s, and batching does not
+come for free on the CPU. Dead even with a 2 - 3 x better hand-written kernel on the EPYC 7543 (untestable here).
+
+Where the exact options stand after today (evaluated run: P ≈ 3230 s prefill, D ≈ 1350 s decode-only, target total
+<= 3200 - 3800 s):
+- mixed steps: -3 % ... +6 % locally (above); MTP draft 2: step +5 ms for 1.74 -> 2.18 tokens, ≈ -12 % of D = -3.6 %
+  of the run, needs 256 pool blocks; decode attention kernel: <= -4 %; pairing by admission order: dead (12-08);
+- decode concurrency is bound by the pool (253 - 269 blocks = 2.0 - 2.2 average books): even perfect pairing (with
+  parking of decoders in the host store) ends at D / 2.2 -> ~3840 s, the edge of the target, for a large and risky
+  scheduler change; prefill is FLOP-bound.
+Conclusion: no exact change known to me reaches the target; an all-pass by 12-20 is unlikely.
+
+**Correction to `dec_ctx_probe` (11:30).** Third book (18, 83k tokens): 33.1 - 35.3 ms per decode-only step, against
+48 - 51 ms (145k) and 52 - 56 ms (255k). That is not a context effect: the card's SM clock was 735 - 1350 MHz at
+64 - 70 °C after the 152 s / 72 s prefills and 1785 MHz after the 29 s one, so the probe mostly measured the thermal
+throttle (a longer prefill leaves a hotter card). The context share of a decode step is therefore taken from the
+attention microbenchmark instead (2176 queries over 133k FP8 context: 98 ms per layer = 0.045 ms per query token and
+layer -> ~1 ms for two query tokens and nine layers, a few ms at most with the decode kernel's lower efficiency).
+Conclusion unchanged: a decode step is the weight read; unthrottled it takes ~33 ms on this card.
+Solo cold TTFT in this run: 152 s (255k), 72 s (145k), 29 s (83k).
+
+## 2026-12-16 12:40 - 12:55: decode rows with CPU attention over the host copy of the context (idea + kernel microbenchmark)
+
+Hourly check: Q&A 35 comments (new: team 범용성 asks what happens to a team's other valid submissions if its best one
+fails the final reproduction; no organizer reply to it or to the token-pruning question), leaderboard unchanged
+(last-modified 12-16 07:29 KST, ten teams, YunS absent).
+
+**Idea.** A request that has finished its prompt only needs, per step, (a) the weight products for its 2 - 3 new
+rows, which the GPU does for all decoding requests in one weight read, and (b) attention of those rows over its
+context in the 8 attention layers + the MTP head. (b) is what pins its ~125 pool blocks (2.5 GB for a 136k-token
+book) and thereby blocks the next cold book ("decode-only steps while a book waits", D ≈ 1350 s of the evaluated
+4580 s). The context is already in the host store (FP8, `/dev/shm`). If (b) is computed on the CPU from the host
+copy, a decoding request holds no attention blocks in the pool: the next book starts at once, every decode step
+carries all decoding requests, and decode rows can ride in prefill steps (the CPU works while the GPU runs the
+chunk's attention). Rules: README l.131 / l.267 allow CPU offload of weights and KV cache inside the container's
+memory limit; the computation stays exact (fp32 on the CPU side). This is different from the CPU decode rejected
+at 11:00 (that one moved the weight read to the CPU: 320 ms per step).
+
+**Kernel prototype** (`scripts/lab/attn_cpu.c`; AVX2 + FMA only, as on the evaluation's EPYC 7543; OpenMP; e4m3
+decoded with integer operations, online softmax per piece, pieces merged by log-sum-exp; self-check against a
+double-precision scalar reference: max abs difference 7e-6). Local Xeon Silver 4416+ (20 cores), context in 9
+layers x (K + V), cache-cold:
+
+| context | queries per KV head | threads | per decoder-step (9 layers) | core-seconds |
+|---|---|---|---|---|
+| 136k | 8 (2 rows x 4 heads) | 20 | 100 - 112 ms | 2.0 |
+| 136k | 4 | 20 | 81 ms | 1.6 |
+| 136k | 12 | 20 | 134 ms | 2.7 |
+| 136k | 8 | 10 | 178 ms | 1.8 |
+| 136k | 8 | 1 (2 layers) | 411 ms | 1.85 per 9 layers |
+| 136k | 8 | 40 (SMT) | 98 ms | no gain from SMT |
+| 255k | 8 | 20 | 186 ms | 3.7 |
+
+Scales linearly with cores and context; about 60 % of the cost is the FP8 decode (1.2 core-s fixed + 0.1 per
+query), so a pre-widened fp16 copy (F16C) should roughly halve it at twice the memory traffic (25 GB/s used here).
+Extrapolated to 64 EPYC cores at equal per-core speed: ~31 ms per decoder-step for a mean book, ~150 ms per step
+with five summaries decoding at once, against a step cadence of 270 - 540 ms (one prefill chunk). Total CPU demand of
+a run: ~40k decoder-steps x 2 core-s = 80k core-s = 1250 s of 64 cores inside a ~3500 s run. Feasible **if the
+container gets the machine's cores** (the organizers never answered how many CPUs the container has -> needs a
+runtime check with the present path as fallback).
+
+**What it would buy** (`sim_eval.py`, P = 3230 s, shuffled, EDF, 20 seeds; first column reproduces v0.13.0's 54 %):
+
+| arrival model (rate, θ) | now (D 1350) | D 600 | D 400 | D 200 | D 200 and P / 1.1 |
+|---|---|---|---|---|---|
+| 0.1 req/s, 2.8 | 54 % (4617 s) | 74 % | 82 % | 89 % (3468 s) | 97 % (3175 s) |
+| 0.06, 1.5 | 51 % | 65 % | 71 % | 78 % | 89 % |
+| 0.05, 1.2 | 53 % | 70 % | 77 % | 83 % | 92 % |
+| 0.045, 1.0 | 55 % | 74 % | 81 % | 87 % | 94 % |
+
+All requests pass in 0 - 9 of 40 seeds at D 200 (0 - 5 at D 400). So this is the largest exact lever found so far
+(total 4580 s -> ~3450 - 3650 s, SLO pass 54 % -> ~75 - 90 %), and it corrects the 11:30 note: "3200 - 3800 s" was
+too generous, the simulator wants ~3200 s or less for an all-pass, which CPU attention alone does not reach.
+Engineering: decode rows must leave the FlashInfer path (per-layer GPU -> CPU -> GPU hand-over of q and the
+result), the request's blocks must be released while it still runs (tail tokens and generated tokens in a private
+host buffer), GDN state stays in the pool, the scheduler must stop charging blocks for such a request; several
+days, with a fallback when few CPUs are visible. Not started.
+
+**Kernel, second pass (12:55 - 13:00).** The first version was memory-latency bound, not compute bound: it walked
+the context head by head (256 of every 1024 bytes, so the hardware prefetcher restarted at every page), and the
+query count was a run-time value, which kept the accumulators in memory. Version in `scripts/lab/attn_cpu.c` now:
+all four KV heads of a key in one sequential sweep, tiles of 16 keys, software prefetch of the tile's V, loops
+specialised for 4 / 8 / 12 queries; `-DHALF` reads a pre-widened fp16 copy instead of FP8. Same self-check (6e-6).
+
+| context, queries | format | threads | per decoder-step | core-seconds |
+|---|---|---|---|---|
+| 136k, 8 | FP8 | 20 | 72 ms | 1.43 |
+| 136k, 8 | fp16 copy | 20 | 60 ms | 1.19 |
+| 136k, 4 | FP8 / fp16 | 20 | 71 / 51 ms | 1.43 / 1.03 |
+| 136k, 12 | FP8 / fp16 | 20 | 98 / 78 ms | 1.96 / 1.55 |
+| 136k, 8 | FP8 / fp16 | 1 | - | 0.99 / 0.82 (per 9 layers) |
+| 255k, 8 | FP8 | 20 | 132 ms | 2.65 |
+
+So ~1.0 - 1.4 core-s per decoder-step for a mean book instead of 2.0: ~16 - 22 ms on 64 cores, ~100 ms per step
+with five summaries decoding, ~50k core-s (800 s of 64 cores) per run. The numbers above replace the first table's
+extrapolation; the conclusions (feasible with the machine's cores, total ~3450 - 3650 s, not an all-pass by
+itself) are unchanged.
+
+## 2026-12-16 13:00 - 13:35: CPU attention inside the server, verify mode (`ca_verify2`)
+
+Integration map (sub-agent report + own reading of vLLM 0.34): a 1088-token block is 17 FlashInfer pages of 64
+tokens, per layer `[page][head][token][K 256 | V 256]` bytes (HND), 2,228,224 B; the host store keeps a block's nine
+attention tensors (8 layers + MTP) back to back in a row of 20,054,016 B, keyed per request by
+`RequestOffloadState.group_states[g].offload_keys` -> `manager._policy` chunk ids, pinned with
+`_prepare_load` / `complete_load`; only full prompt blocks are stored, so the partial last prompt block and the
+generated tokens ("tail") stay on the GPU. `SingleTypeKVCacheManager._remove_blocks_in_range` (the sliding-window
+mechanism) frees a request's leading blocks and leaves the null block in their place; the worker's block table is
+append-only. Decode rows of <= 32 tokens replay CUDA graphs (no Python hooks) -> eager while a request is on the
+CPU path.
+
+Code (uncommitted): `aisc_patches/cpuattn.c` (library: pthread pool, both page layouts, any number of requests per
+call, returns the output and log2-sum-exp per row and head; checked against a float64 numpy reference in
+`scripts/lab/test_cpuattn.py`, max abs difference 1e-5) and `aisc_patches/cpuattn.py` (`AISC_CPUATTN=verify|on`):
+scheduler side registers a decoding request once all its full prompt blocks are ready in the host store and pins
+them; worker side plans a second FlashInfer wrapper over the tail pages of those rows, runs the CPU kernel over the
+host blocks while the GPU runs the stock kernels, and merges both parts by their log-sum-exp weights.
+
+`ca_verify2` (dev39 + working tree mounted, books 18 and 5, one summary + one next each, verify mode = both paths,
+stock result kept): 10,600 layer calls compared, relative difference of the merged result to the stock decode
+kernel **mean 2.7e-3, max 4.6e-3** (the stock output is BF16: 2^-9 relative rounding per element), body weight
+0.2 - 0.8 of the attention mass, all nine tensors including the MTP head's. CPU time 10.6 ms per layer call for the
+83k-token book with 18 threads (95 ms per decode step; the microbenchmark predicted ~55 ms, the difference is
+unexamined). 0 errors, answers produced as usual. So host addressing, page layout, merge convention and row mapping
+are right.
+
+## 2026-12-16 13:37 - 14:20: generic rows, release mode (`ca_verify2b`, `ca_on2`)
+
+Second version of `cpuattn.py`: rows of registered requests are handled wherever they sit in the batch (a request
+that gets a single token in some step is planned by vLLM as a prefill row), the tail kernel is a causal FlashInfer
+prefill wrapper (any number of query rows per request, returns the log-sum-exp), no stand-in for vLLM's own
+wrappers. In `on` mode the FlashInfer builder gets a copy of the step's metadata in which these rows have their
+tail pages shifted to the front and their length shortened, so the stock kernels compute the tail only (their
+output for these rows is overwritten by the merged result), and two `schedule()` calls after registration the
+request's full prompt blocks go back to the pool (`_remove_blocks_in_range`). CUDA-graph dispatch returns "eager"
+while any request is registered.
+
+- `ca_verify2b` (new code, verify): same differences as `ca_verify2` call for call (2.71e-3, 2.96e-3, ...), all four
+  answers identical to `ca_verify2`.
+- `ca_on2` (release mode, same two books): **0 errors, no preemption, 152 blocks released** (both requests of the
+  first book, 76 each), next answers 2 of 2 identical, summaries differ in wording as between any two exact runs
+  (798 / 657 tokens against 1126 / 913; gold score 0.347 against 0.342). Peak GPU memory 23198 MiB (same as verify).
+- Cost on this machine: a decode-only step with one request on the CPU path takes **125 ms** (stock ~35 - 55 ms
+  with CUDA graphs): 9 layer calls x 10.4 ms on 18 threads for 76 blocks + an eager GPU step. So here a lone
+  decoding request is 2.5 - 3 x slower on the CPU path; the gain has to come from the freed pool (next book starts
+  at once) and from decode rows riding in prefill steps, where the CPU works while the GPU runs the chunk.
+  Evaluation machine: 64 cores instead of 20, so ~3 x less CPU time per step if the container gets them.
+
+Kernel after that: jobs are page ranges (8 pages) instead of 2-block ranges (76 blocks gave only 38 jobs for 18
+threads), worker threads spin ~3 ms before sleeping (layer calls of a step are a few ms apart). Microbenchmark
+1.41 - 1.70 core-s per decoder-step (was 1.8 - 2.0).
+
+Dockerfile: `libcpuattn.so` is compiled in the image (`gcc -O3 -mavx2 -mfma`), `AISC_CPUATTN_DEFAULT` build
+argument (empty = off). Running: `ca_b8_on` (eight books, two requests each, shuffled, 0.1 req/s; base 655 s) and
+`ca_b8_mix` (same + `AISC_MIX=1088`: a chunk of <= 1088 tokens in every step while something decodes).
+
+**14:36 check.** Q&A 36 comments; the newest (12-16 13:01 KST, another team) asks whether one SLO-failing request
+invalidates a submission or a pass-rate criterion exists, whether failure mails can say how many requests failed
+and on which metric, and mentions an expected evaluation wait of 30 h+; no organizer reply yet. Leaderboard:
+the organizers' repository raised the list limit from 10 to 30 teams (commit 7929b316, 14:26 KST) and the CSV now
+shows **28 teams with a valid score** (YunS not among them). So at least 28 teams meet every criterion, including
+the latency one: an all-pass does not take exotic methods. Simulator re-fit per assumed arrival rate (θ chosen so
+that v0.13.0 gives 54 %): with decode-only time 1350 -> 200 s the pass rate is 84 - 90 % for every rate from 0.042
+to 0.1 req/s, with prefill 10 % faster as well 93 - 97 % and all requests pass in 10 - 23 of 40 seeds.
+
+## 2026-12-16 14:20 - 14:55: eight books on the CPU path (`ca_b8_on`, `ca_b8_mix`)
+
+Eight books x (summary + next), shuffled, 0.1 req/s, forced MTP, working tree mounted over dev39.
+
+| run | total | TTFT mean / max | summary TPOT mean / max | summary tokens | notes |
+|---|---|---|---|---|---|
+| `mix_b8_base` (09:20, stock decode) | 656 s | 244 / 584 s | 59 / 136 ms | 6740 | |
+| `ca_b8_on` (`AISC_CPUATTN=on`) | 731 s | 250 / 601 s | 227 / 263 ms | 6878 | 16 requests released 1588 blocks |
+| `ca_b8_mix` (+ `AISC_MIX=1088`) | 675 s | 211 / 512 s | 348 / 458 ms | 7206 | same |
+
+0 errors, no preemption, next answers 8 of 8 identical to the base in both runs, summaries differ as usual (gold
+score 0.337 / 0.339 against 0.325). **No gain on this machine.** Step profile of `ca_b8_mix`: a 1088-token chunk
+step with 5.4 requests riding takes 815 ms against ~650 ms for the chunk alone, a decode-only step with 3.3
+requests 302 ms; the CPU kernel takes 28 ms per layer call there (255 ms per step for nine tensors), i.e. with 18
+threads the CPU side is the bottleneck as soon as three or more requests decode. All-inclusive cost of a decode
+step per request: 37 ms on the CPU path against 35 ms on the stock path - parity, bought with TPOT 6 x higher.
+The evaluation machine has 3.4 x the cores for a 2.4 x faster GPU, so the balance is ~1.4 x better there, but this
+measurement does not show a gain and the earlier estimate (decode-only time 1350 s -> ~200 s) assumed the CPU work
+hides completely behind the chunk's GPU time. It does not: the GPU waits at every attention layer until the CPU
+part of that layer is merged. Realistic expectation for the evaluation: decode-only time roughly halved, not
+removed (total ~3700 - 3900 s), if the container has the cores.
+
+**What the 28 valid teams say about the load (14:40 note continued).** Two readings of the hidden run were open
+since 12-16 03:30: (A) 0.1 req/s with loose thresholds, where a pass needs ~1.4 x our capacity, or (B) ~0.045 req/s
+with thresholds near 10 x our own solo time, where v0.12.0 (0.0443 req/s, mail: "not a load problem", the ~8 %
+longest requests rejected by the short context) kept up and v0.13.0 (all requests served) ran ~290 s past the
+arrivals. 28 teams cannot all be 1.6 x faster than this server, so (B) is now the likelier one. Under (B) the gap is
+the work of the longest books (~550 s) minus v0.12.0's slack: **~7 % of the run plus a margin**, which is the size
+of what the exact levers can give (decode rows on the CPU path, draft length 2, smaller overheads). The simulator
+stays pessimistic for (B) (84 - 87 % with decode-only 200 s) because its thresholds are fitted tightly to the 54 %.
+
+## 2026-12-16 15:00 - 15:50: organizers' answer on the SLO rule, leaderboard history, what a pass needs
+
+**Q&A, organizers 12-16 14:43 KST (comment 37).** (1) One request over its TTFT or TPOT threshold makes the whole
+submission invalid - there is no pass-rate criterion. (2) The TPOT threshold is 10 x the Baseline value whatever the
+number of output tokens. (3) A repetition guard (detect a repeated passage, drop the token that causes it, take the
+next most likely one; same rule for every request, request parameters untouched) is **allowed**. (4) Weight pruning
+(2:4, head / layer removal): not allowed. (5) Run-time quantization or low-precision arithmetic on the weights: not
+allowed. (6) Lossless weight compression restored to BF16 before use: allowed. (7) Leaving out modules not used for
+text: allowed. (8) Run-time intermediate state (activations, hidden-state cache) in another precision: allowed (this
+covers the FP8 KV cache). Token pruning / sparse attention: still no answer.
+
+**Leaderboard history** (`rank/rank2026.csv`, 48 commits): reset to empty on 12-01; first valid team 12-10 11:15
+KST; **nine valid teams within the first 16 hours** (12-10), ten on 12-11, 28 on 12-16 (list limit raised from 10
+to 30 today, so the count between is unknown). New teams entered at ranks 1, 1, 1, 2, 2, 3, 5, 6, 6, 8, 9, 10 of
+the list at that time. No scores are published; other teams' public repositories (two found) contain nothing.
+
+**What a pass needs (simulator `sim_rate.py`, all arrival-rate models from 0.045 to 0.1 req/s, threshold slack
+fitted to v0.13.0's 54 % in each).** The answer does not depend on the arrival rate:
+
+| total work | pass (requests) | all requests pass (of 24 seeds) |
+|---|---|---|
+| 4300 s (v0.13.0) | 54 % | 0 |
+| decode-only 1350 -> 675 s | 69 - 72 % | 0 |
+| decode-only -> 400 s | 78 - 83 % | 0 - 1 |
+| decode-only -> 200 s | 85 - 90 % | 1 - 4 |
+| prefill / 1.1, decode-only 400 s | 87 - 91 % | 3 - 8 |
+| prefill / 1.2, decode-only 200 s (2660 s) | 99 - 100 % | 15 - 23 |
+| prefill / 1.5, decode-only 200 s (2170 s) | 100 % | 24 |
+
+Fitted slack: 0.81 at 0.045 req/s, 1.12 at 0.05, 1.58 at 0.06, 2.07 at 0.075, 2.74 at 0.1 (baseline cold TTFT in
+units of our own prefill time). Since one failing request invalidates the run, **a valid result needs total work
+<= ~2700 s, 1.6 - 1.7 x the present capacity, and that is below the exact prefill alone (2950 s)**. The "7 %" reading
+of 14:55 is withdrawn: at a load factor just below 1 the simulator still fails 10 - 20 % of the requests. Caveat: the
+simulator is non-preemptive and single-server, the real server interleaves; it was calibrated on the same structure.
+
+Consequence: no exact lever (decode rows on the CPU, draft length 2, pairing) reaches a valid result; they move the
+pass rate from 54 % to 80 - 90 %. A valid result needs the prefill to become ~1.5 x cheaper, which only an
+approximate prefill attention can give (attention is ~60 % of a 130k-token prefill). The measured window variant
+(12-16 03:40, 05:40) lost 3 of 60 requests (two looping summaries, one flipped short answer); the loop guard is
+now explicitly allowed. Next: a selection that keeps more of the attention mass than a plain window (block top-k),
+measured first as captured attention mass, then end to end.
+
+## 2026-12-16 15:10 - 15:25: where the prefill attention mass sits (`AISC_ATTN_MASS=1`, run `sp_mass`, stopped early)
+
+Diagnostic in `attn_seg.py`: the exact path with 2176-token segments returns the log-sum-exp of every segment, so
+the share of each query/head's attention mass per segment is known. Always kept: segment 0 (first 2176 tokens) and
+the last segment (the chunk itself and up to 2176 tokens before it). Numbers = mean share of the mass that is lost,
+per attention layer (seven layers report; the eighth is skipped by the dead-code path on non-final chunks), book 4.
+
+| context | nothing else kept | + 4 most recent blocks | + best 4 blocks (hindsight) | + 8 most recent | + best 8 (hindsight) |
+|---|---|---|---|---|---|
+| 15k - 35k tokens | 26 - 42 % | 12 - 18 % | 9 - 17 % | 3 - 8 % | 3 - 7 % |
+| 35k - 87k tokens | 27 - 48 % | 18 - 32 % | 16 - 32 % | 12 - 24 % | 11 - 22 % |
+
+- A quarter to a half of the attention mass of an average query lies in the far context, in every layer.
+- It is **diffuse**: choosing the blocks with hindsight (per chunk or per KV head, from all queries or from 64
+  sampled ones) keeps barely more than the most recent blocks do. There are no few "important" blocks, so block
+  top-k selection cannot work, and a window drops 15 - 30 % of the mass - consistent with the lost requests of the
+  window runs.
+- Diffuse mass suggests the other family: keep a **uniform subsample** of the far pages and add log2(stride) to its
+  log-sum-exp (an unbiased estimate of the far part). Next diagnostic `AISC_ATTN_ERR=1` measures the relative error
+  of the attention output itself for window / strided schemes (run `sp_err`).
+
+## 2026-12-16 15:15: repetition loops in past outputs (`scratchpad/scan_rep.py`)
+
+4193 distinct outputs of 217 past runs, tokenized: an exact repeated 32-token n-gram occurs in 2.1 % of the
+summaries (63 of 3022; all of them run to the 1200-token limit; mean gold score 0.234 against 0.361) and in none
+of the 1171 short answers. Of the 18 summary outputs that scored below 0.6 x the median of their own request,
+**16 are loops** (requests 12, 19, 14, 63, 40, 1; requests 48, 54, 56, 79 loop often at a lower but stable score).
+So nearly every per-request accuracy failure of a summary is a loop, in the exact builds too.
+
+New `aisc_patches/loopguard.py` (vLLM logits processor, `--logits-processors aisc_patches.loopguard:LoopGuard`,
+`AISC_LOOPGUARD=N`, default 32): a candidate token that would complete an N-gram already present in the request's
+own generated text is removed, so a loop is cut after 31 repeated tokens; other text is untouched; same rule for all
+requests (explicitly allowed by the organizers on 12-16). Works on the draft rows of speculative decoding. Offline
+test against a plain-Python reference (`scratchpad/test_loopguard.py`, run inside the image): 2063 rows, 373 with a
+ban, 0 mismatches. Runs queued: `lg_on4` (books 12, 19, 54, 56 with the guard) and `lg_ref4` (same without).
+
+## 2026-12-16 15:25 - 16:35: repetition guard, first runs (`lg_on4`, `lg_ref4`)
+
+Books 12, 19, 54, 56 x [summary + next], book order, forced MTP, working tree over dev39.
+
+| request | no guard (`lg_ref4`) | 32-gram guard (`lg_on4`) | past runs (median / loop score) |
+|---|---|---|---|
+| en_sum/12 | 0.355, 899 tokens | 0.299, 1200 tokens | 0.333 / 0.06 - 0.09 |
+| en_sum/19 | 0.362, 848 tokens | 0.322, 1087 tokens | 0.321 / 0.06 |
+| en_sum/54 | 0.375, 745 tokens | 0.177, 1200 tokens | 0.099 / 0.093 |
+| en_sum/56 | 0.065, 1200 tokens (loop from token 76) | 0.073, 1200 tokens | 0.065 / 0.065 |
+
+- The guard works mechanically: server starts with the processor, 0 errors, 54 guarded rows in 2000 steps, no
+  repeated 32-gram in any output, the four short answers identical to the run without it, TPOT unchanged
+  (23 / 34 ms).
+- This pair does not measure its benefit: the summaries of two exact runs differ anyway (the unguarded run happened to
+  have no loop in 12, 19 and 54, the guarded one entered the loop state in 54 and 56). What the guarded outputs show:
+  a 32-gram rule alone is too weak for short-period loops - `The text is **"The Monk"**? No.` (12 tokens) repeats
+  two and a half times, then one word changes and it goes on to the token limit (54: 0.177 instead of the usual
+  0.093 of a full loop; 56: 0.073).
+- Past outputs, stricter rules (loop = repeated 32-gram, 63 of 3026 summaries): "a 12-gram may not occur a third
+  time" fires in 61 of the 63 loops and in 0.51 % of the other summaries (the examples are small loops that
+  escaped on their own); "8-gram a fourth time" 62 / 63 and 0.71 % (some are long names); 6-grams fire in 3 - 7 %.
+  Guard extended to a rule list, default `AISC_LOOPGUARD=32:1,12:2` (offline test: 2063 rows, 0 mismatches);
+  run `lg2_on4` queued.
+
+## 2026-12-16 16:27 - : output error of sparse prefill attention (`AISC_ATTN_ERR=1`, run `sp_err`, books 4 and 8)
+
+For every prefill chunk and attention layer the exact result is compared with schemes that keep the first 1024
+tokens, the chunk and its recent past, and a part of the far context. Relative L2 error of the attention output per
+head (mean over heads; worst head in brackets), context 40k - 90k tokens, seven layers:
+
+| scheme | tokens attended | error |
+|---|---|---|
+| exact via the sampling kernel with stride 1 (self-check) | 100 % | 0.2 % |
+| window 16k | 36 % | 9 - 17 % (22 - 45 %) |
+| window 4k | 14 % | 16 - 28 % (33 - 63 %) |
+| every 4th token of the far part, weighted, + 4k recent | 35 % | 7 - 11 % (18 - 28 %) |
+| every 8th token | 25 % | 9 - 15 % (24 - 35 %) |
+| every 16th token | 19 % | 13 - 19 % (30 - 47 %) |
+| every 32nd token | 17 % | 16 - 24 % (37 - 68 %) |
+| every 8th page (64 tokens) | 25 % | 10 - 18 % |
+| every 8th page, unweighted | 25 % | 13 - 22 % |
+
+Sampling with the log2(stride) weight is better than a window of the same cost (7 - 11 % against 9 - 17 % at a third
+of the tokens) and token-level sampling is better than page-level, but the error is still ~10 % of the attention
+output per layer: the far mass is spread over many blocks yet peaked on individual tokens inside them, so neither
+selection nor sampling approximates it cheaply. Real path implemented anyway for an end-to-end reading
+(`AISC_ATTN_SP=<stride>`, `AISC_ATTN_SP_RECENT`, default off): run `shape_s3_sp4` (30 books, stride 4, with the
+guard) queued against `shape_s3_ours`.
+
+`sp_err` finished 16:48. Longer contexts (mean error over heads, range over the seven layers):
+
+| scheme | 90k - 160k: tokens / error | 160k - 250k: tokens / error |
+|---|---|---|
+| window 16k | 17 % / 11 - 23 % | 10 % / 13 - 29 % |
+| every 4th far token, weighted | 30 % / 6 - 12 % | 28 % / 5 - 12 % |
+| every 8th | 18 % / 8 - 16 % | 16 % / 7 - 17 % |
+| every 16th | 12 % / 10 - 21 % | 10 % / 9 - 22 % |
+| every 16th + 16k recent | 22 % / 8 - 18 % | 15 % / 8 - 18 % |
+
+At equal cost the weighted sample has about half the error of the window, and the error does not grow with the
+context, but it stays near 10 % per layer. Next diagnostic (`sp_err2`, books 4 and 54): score every far token with
+32 or 128 sampled query rows of the chunk (3 - 6 % of the exact cost), keep the top 1/16 - 1/4 per KV head exactly
+and sample the rest (`q32:8+t16` etc.) - tests whether the peaks are shared by the queries of a chunk.
+
+`lg2_on4` (17:22, rules 32:1 + 12:2, 210 guarded rows): en_sum/12 0.240, /19 0.322, /54 0.115, /56 0.074 - no better
+than the 32-gram rule alone (0.299, 0.322, 0.177, 0.073). The loops of 54 and 56 are a title-guessing spiral
+(`The text provided is **"The Neb"**? **No.** ... **"The Ned"**? ...`): excluding tokens only makes the model vary
+the wording, it does not leave the state. Conclusion: the guard removes verbatim repetition and is free of false
+positives with the 32-gram rule (kept as the default, off unless the processor is passed to vLLM), but it does not
+turn a looping summary into a good one; it is a small gain (loop scores 0.07 - 0.30 instead of 0.06 - 0.09), not a fix.
+
+## 2026-12-16 17:22 - 17:42: token selection by sampled queries (`sp_err2`, books 4 and 54, stopped in the last book)
+
+Every far token is scored with the attention mass it gets from 32 or 128 sampled query rows of the chunk; the top
+1/16 - 1/4 per KV head is attended exactly, the others are sampled every 16th or 32nd with the weight
+(`q<rows>:<1/top>+t<stride>`). Mean relative error over heads, range over the seven layers:
+
+| scheme | 40k - 90k: tokens / error | 90k - 160k | 160k - 235k |
+|---|---|---|---|
+| window 16k | 36 % / 9 - 17 % | 17 % / 10 - 26 % | 10 % / 11 - 32 % |
+| every 4th token | 35 % / 7 - 11 % | 30 % / 5 - 13 % | 28 % / 5 - 14 % |
+| q32, top 1/8 + every 16th | 30 % / 6 - 10 % | 23 % / 5 - 9 % | 21 % / 4 - 9 % |
+| q128, top 1/8 + every 16th | 30 % / 5 - 8 % | 23 % / 4 - 8 % | 21 % / 4 - 7 % |
+| q128, top 1/16 + every 16th | 24 % / 6 - 11 % | 18 % / 5 - 10 % | 16 % / 5 - 10 % |
+| q32, top 1/4 + every 16th | 40 % / 4 - 7 % | 34 % / 4 - 7 % | 33 % / 3 - 6 % |
+
+Selection by sampled queries is real (a third of the window's error at about the same cost), yet 4 - 7 % of the
+attention output per layer remains with a fifth of the tokens: the peaks are specific to each query, which is the
+12-07 finding again ("attention over a 100k-token book is diffuse ... no usable sparsity"). No cheap approximation of
+this model's prefill attention is accurate to the ~1 % of the FP8 cache noise. The implemented `AISC_ATTN_SP` path
+(plain stride) is not run end to end for now.
+
+## 2026-12-16 17:43 - : emulation of the evaluated run at the evaluated load factor (`c37_h2_rate_k5.25`, `_k6.3`)
+
+Why: the threshold slack fitted by the simulator is 0.8 - 1.1 for an arrival rate of 0.045 - 0.05 req/s and 2.7 for
+0.1 req/s. The baseline computes the same FLOPs with the same kind of kernels on the same card, so a baseline cold
+TTFT of ~1 x our own prefill time is the physically plausible value, i.e. the slow-arrival reading. Under it
+v0.13.0 ran at a load factor of 0.045 / 0.0415 = 1.085. The simulator is single-server and non-preemptive, so its
+statement about load factors below 1 ("still 10 - 20 % fail") is not reliable; the real server interleaves. Runs:
+the v0.13.0 image (cand37, nothing mounted, forced MTP), 86 books x [summary + next], shuffled, arrival rate set for
+a local load factor of 1.085 (`TIME_SCALE=5.25`; local work for this set 9798 s) and then 0.9 (`6.3`). Reading:
+share of requests with TTFT <= X x the local solo estimate (X ~ 5 - 8 corresponds to the 10 x baseline threshold
+because the local run is more prefill-heavy than the evaluated one). If 1.085 reproduces ~54 % and 0.9 passes
+everything, the gap is ~17 % of capacity and the exact levers (decode rows on the CPU, draft length 2) are enough.
+
+## 2026-12-16 17:46 - 18:05: organizers allow prompt selection before layer 0; `aisc_patches/prune.py` (AISC_PRUNE)
+
+Q&A reply of 16:39 KST to another team's two questions: (1) training-free token / block selection on the prompt
+before prefill ("원본 prompt 전체를 분석하여 중요 토큰/블록을 선별한 뒤 모델 prefill에 투입") - **allowed**;
+(2) token eviction or skipped layer computation inside the model - **not allowed**. So the sparse attention work of
+this afternoon (`AISC_ATTN_SP`, inside the model) stays unshipped, and the load-factor emulation (`c37_h2_rate_k5.25`,
+stopped after 20 min) lost its purpose: the work per request can now be cut by a large factor instead of 17 %.
+
+`prune.py` (text level, before tokenization, wraps `BaseRenderer._tokenize_prompt` outside `tokreuse`): pure deletion
+of blocks of the long middle part of the prompt; first 6000 and last 3000 characters verbatim.
+- skeleton (depends on the document only, so siblings share a prefix): blocks of ~1200 characters cut at line /
+  sentence ends; strata of `2 / ratio` blocks, the 2 with the most mentions of the document's frequent proper names
+  are kept (`sal`), or evenly spaced blocks (`uni`). Budget `max(ratio x body, 100k chars)`; prompts below 130k
+  characters are untouched.
+- focus (on top, at most half the budget): places quoted by the end of the prompt. A word 3-gram of the last 3000
+  characters that occurs <= 3 times in the body marks its positions (weight 1 / count); marks worth >= 2 within 300
+  characters are a quoted place; worth >= 5 (a quoted sentence) keeps +-3000 characters, a weaker one its block.
+
+Offline check on the 86 books x (1 summary + 3 next + 2 blank), ratio 0.33 (`scratchpad/prune_lab.py`): kept share
+0.355 (summary) / 0.368 (next) / 0.363 (blank) of the characters (tokens: same share); the passage, its true
+continuation and all four candidates are present in 258 / 258 next prompts, the blank sentence in 171 / 172;
+selection takes 72 ms per prompt (max 147 ms). First GPU run: `pr_sal33_k2.9` = the scenario of `c37_h2_emul_k2.9`
+(86 books x [summary + next], shuffled, k = 2.9; cand37 needed 9798 s and was fully backlogged), dev39 + mount.
+
+## 2026-12-16 18:05 - 19:38: first run with prompt selection (`pr_sal33_k2.9`, ratio 0.33, mode sal, no pointed mode)
+
+Scenario of `c37_h2_emul_k2.9` (86 books x [summary + next], shuffled, k = 2.9), dev39 + mounted tree.
+
+| | cand37 full prompt (`c37_h2_emul_k2.9`) | ratio 0.33 |
+|---|---|---|
+| duration | 9798 s | 5281 s (1.86 x) |
+| errors | 0 | 0 |
+| summary mean ROUGE-Lsum | 0.3501 | 0.3515 (1.004 x; 1.007 x the mean of five full-prompt runs) |
+| summary, lowest ratio to the full-prompt run | - | 0.76 (book 57), p10 0.87, median 1.00; none below 0.6 x of any of 5 references |
+| next mean | 0.9396 | 0.9385; 82 of 86 outputs identical |
+| TTFT / est at this load | p50 25.6, max 93 | p50 3.7, p90 9.6, max 20.9 (still over capacity at k = 2.9) |
+
+- The summaries do not suffer from reading a third of the book: the mean is unchanged, the two books that loop with
+  the full prompt (54: 0.099, 56: 0.065) give normal summaries (0.323, 0.150), and 5 summaries hit the 1200-token
+  limit against 6.
+- next: two answers changed between right and wrong, one in each direction (67/0 right -> wrong, 26/0 wrong ->
+  right), and 49/0 is wrong in both with a different wrong option (score 0.0 against 0.1). Per-request floor: 67/0
+  and formally 49/0 are below 0.6 x. The full-prompt runs flip ~1 % of such answers between themselves as well
+  (12-08), so this is the known near-tie risk, but it is not smaller with the selection.
+- Prefix cache hits: 0 % (the two requests of a book differ after the first quoted place and arrive far apart), so
+  every request is a prefill of its own: 2 x est(0.36 n) per book instead of est(n). Hence the gain of 1.86 x and
+  not more. Next: the pointed mode (questions that quote the book keep a 6 % skeleton and the quoted places:
+  12 - 13k tokens instead of 47k; offline 258 / 258 next and 172 / 172 blank evidence kept), run `pr_q_pt` =
+  the 430 questions of the public-style workload (3 next + 2 blank per book) against `c11_all86_k3`, `c10_all86_*`.
+
+## 2026-12-16 19:39 - 20:26: questions with the pointed mode (`pr_q_pt`, 430 questions = 3 next + 2 blank x 86 books)
+
+`prune.py` now takes the task text (after the last "\n\nTask:", else the last paragraph; chat template markers
+ignored) and, if that text quotes the document, keeps a 6 % skeleton (floor 24k characters) plus every quoted place
+with at least 1500 characters on both sides (3000 for a quoted sentence). Offline: 258 / 258 next and 172 / 172
+blank evidence present, 0 of 86 summaries taken for a pointed task, prompts of 9 - 21k tokens (mean 12 - 13k).
+
+| | full prompt (mean of `c11_all86_k3`, `c10_all86_k3`, `c10_all86_k2.2`, `c11_all86_k2.2`) | pointed |
+|---|---|---|
+| next (258) mean score | 0.9169 | 0.9606 |
+| blank (172) mean score | 0.9743 | 0.9810 |
+| right in every reference, wrong now | - | 2 (next 8/2, 48/0) |
+| wrong / worse in the reference, right now (>= 1 / 0.6 x) | - | 14 - 15 |
+| below 0.6 x between two full-prompt runs | 0 - 1 of 430 | 2 of 430 |
+| run | - | 430 requests in 2377 s at 0.2 req/s arrivals (5.5 s per question), 0 errors |
+
+The answers get better on average (the passage is easy to find in 12k tokens), but two answers that all four
+full-prompt runs have right are wrong, with the passage, its continuation and the candidates all present and
+contiguous in the selected text: the model picks a later sentence of the same scene. So the per-request floor risk
+of a multiple-choice answer is ~0.5 % per question with the selection against 0 - 0.2 % between exact runs; the
+summaries carry no such risk (previous section). Not reducible by keeping more text around the passage (it is
+there); it is the price of changing the context at all.
+
+## 2026-12-16 20:26 - 21:05: summaries at ratio 0.2 (`pr_sum_sal20`, 86 summaries only) - rejected
+
+Mean 0.3471 = 0.994 x the full-prompt mean, but book 12 falls into a loop (0.074 against 0.33 - 0.36, 1200 tokens)
+and the low end is wider (57: 0.72 x, 136: 0.73 x, 73: 0.74 x). Ratio 0.33 had none below 0.76 x. The ratio stays
+0.33; the load does not need more (next section) and the loop risk per summary is what the floor of 60 % punishes.
+Client change for such runs: `ONLY=kind,...` in `scripts/bench_scaled.py` (questions are generated as usual, only
+the listed kinds are sent, ids / prompts / golds equal the full scenario).
+
+## 2026-12-16 21:06: cand40 = cand37 + prompt selection (0.33) + repetition guard
+
+Image `aisc2627:cand40` (sha256:2ebe68bd...), built from the working tree with the cand37 arguments plus
+`--build-arg AISC_PRUNE_DEFAULT=0.33 --build-arg AISC_LOOPGUARD_DEFAULT=1`; the environment differs from cand37 by
+`AISC_PRUNE=0.33`, `AISC_LOOPGUARD_ON=1` (and the unused `AISC_ATTN_WIN=0`, `AISC_CPUATTN=`). Not pushed.
+- `entrypoint.sh`: `AISC_LOOPGUARD_ON=1` appends `--logits-processors=aisc_patches.loopguard:LoopGuard` to
+  `VLLM_EXTRA_ARGS` at the top of the script. A first build added it to the argument list at the bottom, which the
+  MTP start paths (trial, fixed pool) do not use - found on the first start (no "loopguard" line in the log),
+  fixed, rebuilt, the run restarted.
+- Why the guard is in: a loop is the one way a summary falls below the per-request floor, loops come and go
+  between runs of the same prompts (12-16 15:15: 2 % of summaries), and the 32-gram rule turned two of four looping
+  summaries into normal ones with no false positive in ~3000 loop-free outputs. Allowed by the organizers (12-16).
+- `prune.py` fuzzed offline (no newlines, no spaces, CJK, random characters, a task quoting the head, empty task):
+  no exception, output always the input with spans deleted.
+Validation on the image as shipped, forced MTP path (`scratchpad/val_c40.sh`): `c40_h2_k2.9` (86 books x
+[summary + next], shuffled, k = 2.9 = 1.8 x the load factor read for the evaluation), then `c40_pub_k1.5`
+(86 books x 6 requests, k = 1.5).
+
+## 2026-12-16 21:16 - 22:28: cand40 as shipped under 1.8 x the evaluated load (`c40_h2_k2.9`)
+
+| | cand37 (`c37_h2_emul_k2.9`) | cand40 |
+|---|---|---|
+| duration (arrivals span 4988 s) | 9798 s | 4232 s, queue 0 - 3 requests throughout |
+| errors | 0 | 0 |
+| TTFT / est(full prompt): p50 / p90 / max | 25.6 / 56 / 93 | 0.33 / 0.93 / 1.63 |
+| TPOT p50 / max | 36 / 191 ms | 85 / 194 ms (worst 3.5 x solo) |
+| summary mean | 0.3501 | 0.3464 (0.993 x the mean of five full-prompt runs) |
+| next mean (86) | 0.9396 | 0.9906 (85 right) |
+| below 0.6 x | - | 2: summary 19 loops (0.086, guard acted 35 times), next 56/0 right -> wrong |
+
+The latency problem is gone with room to spare: every TTFT is within 1.63 x the solo estimate of the full prompt
+at 1.8 x the load factor at which v0.13.0 was evaluated (threshold ~ 5 - 8 x in these units). What is left is the
+per-request accuracy floor: one looping summary and one changed answer in 172 requests.
+
+## 2026-12-16 22:30 - 23:19: which guard rule ends a loop (`scratchpad/lglab/`, lab server dev39 + mount)
+
+The looping summaries are a "which book is this" spiral: one short claim repeated with small variations
+(`The text provided is the story **"X"** is incorrect. The story is **"X"** is a misnomer. ...`), which a 32-gram
+rule does not see. Lab: seven looping summaries of past runs (books 19, 12 from the selection runs; 56, 54, 63, 14, 1
+from full-prompt runs) are continued from a prefix of the looping output appended to the (selected) prompt, with the
+guard rules switched between rounds through a file (`AISC_LOOPGUARD_FILE`, development only; `|k` makes the last
+k prompt tokens count as generated so the guard sees the prefix as its own output). Score = ROUGE-Lsum of prefix +
+continuation; a normal summary is 0.25 - 0.40, 0.6 x the reference is ~0.19 - 0.22 (book 56: 0.09).
+
+| prefix | no guard | 32:1 | 6:4 + 32:1 | 5:3 + 32:1 | others |
+|---|---|---|---|---|---|
+| up to the first repeated 16-gram | 7 loop (0.07 - 0.14) | 0.22 - 0.36, 56: 0.09 | - | - | 12:1 0.15 - 0.40; 10:1 0.15 - 0.41; 8:1: 14 loops (0.10); 6:2 0.16 - 0.37 |
+| first 24 tokens | 2 loop (56, 14) | 0.15 - 0.40 | - | - | 16:1 0.13 - 0.40; 12:1: 19 0.18, 14 0.14; 10:1 0.13 - 0.43 |
+| first 300 tokens, counted as generated | 7 loop | 0.20 - 0.35, 56: 0.14 | 0.21 - 0.38, 56: 0.09 | 0.22 - 0.37 | 8:3 + 32:1: 54 0.11, 1 0.18; 12:1: 19 0.14, 1 0.17 |
+| first 150 tokens, counted as generated | - | **4 of 7 still loop** (0.07 - 0.17) | 0.25 - 0.39, 56: 0.17 | 0.23 - 0.37 | 7:3 + 32:1: 19 0.18; 6:3 + 32:1: 19 0.09 |
+
+- The 32-gram rule alone is not enough (the failure of `c40_h2_k2.9` reproduced at depth 150). A cap on how often a
+  short n-gram may occur ends the spiral: `6:4` (a 6-gram at most four times) and `5:3` rescue all 14 replays.
+- Cost on ordinary text (1598 loop-free summaries of past runs): 5:3 acts on 19.6 % (names of several tokens
+  mentioned a fourth time), 6:4 on 2.4 % (2.7 tokens each), 7:3 on 0.4 %; none acts on a short answer.
+- Chosen: `AISC_LOOPGUARD` default `6:4,32:1`. **cand41** = cand40 with this default (sha256:ccba0896...).
+  Validation chain on the image as shipped (`scratchpad/val_c41.sh`, from 23:20): `c41_h2_k2.9`, `c41_def_pub_k1`
+  (the image's own start path on this card, public sample), `c41_pub_k1.5`, `c41_h2_k5.25`.
+
+## 2026-12-16 23:20 - 2026-12-17 00:36: cand41 as shipped under 1.8 x the evaluated load (`c41_h2_k2.9`)
+
+Same scenario as `c40_h2_k2.9` (86 books x [summary + next], shuffled, k = 2.9, forced MTP path, nothing mounted).
+
+| | cand40 (guard 32:1) | cand41 (guard 6:4 + 32:1) |
+|---|---|---|
+| errors / duration | 0 / 4232 s | 0 / 4255 s |
+| TTFT / est (full prompt, solo) | max 1.63 | p50 0.37, p90 1.11, max 1.90 |
+| TPOT | max 194 ms | p50 93, max 174 ms |
+| summary mean (ratio to the full-prompt mean) | 0.3464 | 0.3546 (1.016), min 0.159, lowest ratio 0.76 (book 8) |
+| summaries below 0.6 x | 1 (book 19 loops, 0.086) | **0** (no summary below 0.15; 6 at the 1200-token limit as before) |
+| next | 0.9906, 56/0 right -> wrong | 0.9906, **the same 56/0 right -> wrong** (6 wrong -> right) |
+| guard | 35 guarded rows | 21 guarded rows in 20000 steps |
+
+- The summary loop is gone in this run and the guard costs nothing visible (mean summary score up, not down).
+- `en_sum_next/56/0` gives the same wrong option (D instead of A) in cand40 and cand41, and the right one with the
+  full prompt and with ratio 0.33 without the pointed mode: not noise between runs but an effect of the short
+  context on this question. The evidence is intact (passage and its next sentence are adjacent in the kept text);
+  option D is a sentence 1300 characters further on in the same scene. The official generator draws the three
+  wrong options from sentences 5 - 50 sentences away from the right one, so all four are always near the passage.
+- What a wrong answer costs: a wrong **next** option scores 0.1 - 0.19 (fatal against a baseline 1.0); a wrong
+  **blank** name scores 0.6 - 0.89 ("The answer is" matches), i.e. at or above the floor. Count over the runs with
+  the pointed mode against full-prompt references: next right -> wrong 2 of 258 (`pr_q_pt`: 48/0, 8/2) and 1 of 86
+  (here) = 0.9 % per next question; full-prompt runs among themselves ~0.1 - 0.4 %.
+
+The remaining chain was cut after `c41_def_pub_k1` to use the GPU for a question lab (`scratchpad/qlab/`): the
+same next questions (344 with full-prompt references + 344 new, seed 7) under several selection settings, the
+selection done on the client and cand41 serving with `AISC_PRUNE=0`.
+
+## 2026-12-17 00:37 - 00:50: cand41 on its own start path dies in the guard (`c41_def_pub_k1`) -> cand42
+
+`c41_def_pub_k1` = cand41 as shipped without the forced MTP path (on this card the entrypoint chooses MTP off),
+public sample. The engine died at the first step with three requests decoding together:
+
+    loopguard.py apply: gen_ub = ctx.seq_lens_upper_bound_np - rs.prompt_len.np[ctx.idx_mapping_np]
+    ValueError: operands could not be broadcast together with shapes (4,) (3,)
+
+- Cause: `seq_lens_cpu_upper_bound` is allocated with `num_reqs_padded` entries (model_runner.py:1606), i.e. the
+  batch size of the captured FULL decode graph (1, 2, 4, 8, 16), and `idx_mapping_np` has the real number of
+  requests. With speculative decoding (MTP path) decode steps are not padded, which is why every run on the forced
+  MTP path (cand40, cand41: > 20000 guarded steps) went through. Without MTP, three decoding requests = padded to 4.
+- An exception in a logits processor kills the engine: every request after it fails. Which path the evaluation
+  card takes is decided by its free memory at start; cand41 would have been a run of errors on the non-MTP path.
+- Fix (cand42, sha256:13264a5f...): the bound is sliced to the real number of requests, and `apply` is wrapped: on
+  any exception the guard logs `loopguard: disabled after error ...` and passes logits unchanged from then on
+  (same policy as the selection patch). Validation must grep for that line.
+- Lesson: a patch that is only exercised on one start path is not validated. Both paths (forced MTP, the image's
+  own choice) are run for every candidate from now on, each with >= 3 requests decoding together.
+
+Q&A / leaderboard 00:50: 40 comments (two new questions of other teams, no answer yet: fixed smaller
+`--max-model-len`, scope of "weight"); leaderboard file regenerated 23:07 KST, 30 teams.
+
+## 2026-12-17 00:46 - 01:00: cand42 on its own start path (`c42_def_pub_k1`)
+
+Same run that killed cand41 (public sample, 60 requests, k = 1, MTP off on this card): 0 errors, 0 tracebacks,
+no `loopguard: disabled`, guard active (0 guarded rows in 4000 steps: no summary came near a loop), official
+throughput 0.1017 req/s, TTFT / est max 2.37 (98 % within 2 x), TPOT p50 148 / max 213 ms, server peak 22.3 GiB.
+
+## 2026-12-17 01:05 - 03:05: question lab (`scratchpad/qlab/`): how much context a quoting task should keep
+
+Server cand42 as shipped, forced MTP path, `AISC_PRUNE=0`; the selection is done on the client with `prune.py`
+and the settings below, so one server serves every variant. 688 next questions: 258 + 86 with full-prompt
+references (scenarios n3b2, n1b0) and 344 new ones (seed 7, 4 per book).
+
+| variant | pointed-mode settings | prompt tokens (mean) | next wrong vs gold | below 0.6 x a full-prompt run (of 344) |
+|---|---|---|---|---|
+| t0 | pad 400, no skeleton | 4.0k | 15 (2.2 %) | 2: `42/0` right -> wrong, `64/2` other wrong option (0.0 vs 0.08) |
+| s0 | pad 1500 / 3000, no skeleton | 5.7k | 21 (3.1 %) | 2: `49/1`, `93/0` |
+| v0 | cand42 default: pad 1500 / 3000, skeleton 6 % (>= 24k chars) | 13.7k | 26 (3.8 %) | 3: `8/2`, `48/0`, `56/0` |
+| (full prompt, earlier runs) | - | 100 - 250k | ~6 - 8 % | (reference) |
+
+- 8 questions are wrong in every variant (mostly with the full prompt too, same option: sentence splitting of the
+  generator, e.g. `19/0`, `72/1`, `90/2`). The rest is noise of the model on this task: wrong only in t0: 7, only in
+  v0: 18 (McNemar p ~ 0.04). Less context -> fewer wrong next answers, monotone from the full prompt down to 4k.
+- It is not a matter of evidence: in t0 `42/0` the kept text is three blocks (3.4k tokens), the passage is
+  followed directly by the right sentence, and the model answers a sentence from the paragraph before.
+- Each variant loses its own 2 - 3 of 344 against the full-prompt runs (0.6 - 0.9 %): any change of the context
+  moves near-tie answers. No selection setting removes this.
+- **Blank questions do not survive the smallest context**: t0 on the 172 blank questions of n3b2: 17 wrong, **5
+  below 0.6 x**, all of the same kind - the model leaves the answer format and comments on the text ("The provided
+  text contains a mix of excerpts ...", "The sentence ... does not appear ..."), score 0.04 - 0.24. With the
+  default (skeleton kept) no answer of 172 blank + 344 next (`pr_q_pt`, `c41_h2`) or of the 688 lab questions left
+  the format. A prompt that no longer reads like a book invites a comment instead of an answer: the skeleton stays.
+- Next: blank under pad 400 + skeleton 6 % (b1), pad 400 + skeleton 2 % / 8k chars (b2), no skeleton + wide pad
+  (b3), then next under the smallest setting that keeps blank clean.
+
+### 03:05 - 03:46: intermediate settings
+
+| variant | settings | tokens | blank (172): wrong / below 0.6 x / off format | next (688): wrong / below 0.6 x of 344 |
+|---|---|---|---|---|
+| t0 | pad 400, no skeleton | 3.1k / 4.0k | 17 / 5 / 5 | 15 / 2 |
+| b3 = s0 | pad 1500 / 3000, no skeleton | 4.3k / 5.7k | 15 / 0 / 0 | 21 / 2 |
+| b2 = m0 | pad 400, skeleton 2 % (>= 8k chars) | 5.6k / 6.6k | 16 / 0 / 0 | 24 / 4 (`64/2`, `43/0`, `56/0`, `93/0`) |
+| b1 | pad 400, skeleton 6 % | 11.2k | 18 / 0 / 0 | not run |
+| v0 | cand42 default | 13.7k | (`pr_q_pt`: 0 below 0.6 x, 0 off format) | 26 / 3 |
+
+- Either a skeleton or a wide margin around the quoted place keeps the blank answers in format; only the
+  combination "narrow margin and nothing else" (t0) breaks it.
+- Once blank is safe, the advantage on next is gone: m0 24 wrong against v0 26 (9 / 11 discordant), 4 against 3
+  below 0.6 x. The 15 of t0 was the low end of the noise or needs exactly the setting that breaks blank.
+- **Decision: the pointed-mode defaults stay as they are (cand42).** Pooled over the four settings, 11 of 1376
+  next answers (0.8 %) fall below 0.6 x a full-prompt run; that is a property of asking this model this question
+  with any context other than the reference's, not of a setting. `scratchpad/dev4/prune.py` (defaults of m0) is
+  not used.
+
+Final validation of cand42 as shipped, forced MTP path, from 03:47: `c42_pub_k1.5` (86 books x 6), then
+`c42_h2_k5.25` (86 books x [summary + next] at the evaluated load factor); `results/val_c42.log`.
+
+## 2026-12-17 03:47 - 05:54: cand42 as shipped, forced MTP path, 86 books x 6 requests (`c42_pub_k1.5`)
+
+516 requests (86 summaries, 258 next, 172 blank), time scale 1.5 (about 3.5 x the evaluated load), image as shipped.
+
+| | |
+|---|---|
+| errors / tracebacks / `loopguard: disabled` | 0 / 0 / 0 |
+| TTFT / est | p50 0.12, p90 0.66, **max 2.22** (summary 2.22, blank 1.36, next 1.65) |
+| TPOT | p50 55 ms, max 184 ms |
+| peak GPU memory | 23946 MiB incl. 545 MiB idle |
+| guard | 54 guarded rows in 28000 steps |
+| summaries | mean 0.3489 vs 0.3490 (ratio 1.000), **0 below 0.6 x**; lowest vs mean reference 0.65 (`136/0`), 0.72 (`73/0`) |
+| blank | 0.9804 vs 0.9743, 154 / 172 identical, 0 below 0.6 x (lowest 0.67, 0.75) |
+| next | 0.9678 vs 0.9169, 236 / 258 identical, **2 below 0.6 x**: `8/2` (0.095), `48/0` (0.138) |
+
+- Speed, errors, summaries and blank questions meet every condition. The two next misses are the ones known from
+  the lab (2 of 258 = 0.78 %). In both, the correct sentence is in the selected prompt right after the quoted
+  passage (`8/2`: kept at offset 53217 of 79910 chars; `48/0`: 15069 of 47537); the model picks a distractor that
+  lies 700 - 860 characters further on. All four or five full-prompt reference runs answer both correctly.
+- By the organizers' per-request rule this local run would not pass (2 requests below 60 %). What I told the user
+  when the submission was delegated (01:16) was "submit when 0 requests are below the floor, report with the odds
+  otherwise"; the later wording "within 0.8 %" was mine alone. **Not submitted.**
+
+### How often do two full-prompt runs disagree? (offline, the five reference runs, all ordered pairs)
+
+| kind | pairs | below 0.6 x of the other run |
+|---|---|---|
+| next | 3096 | 3 (0.10 %; all `136/0` in one run) |
+| blank | 2064 | 0 |
+| summary (no guard in these runs) | 1720 | 4 (0.23 %; `79/0`, a loop) |
+
+Full prompts agree with each other about 8 x more often on next questions than a selected prompt agrees with a
+full one (0.8 %). With 95 next-like questions: P(no miss) about 0.91 with full prompts, 0.47 with selection.
+
+### Size threshold: keep the full prompt for the smaller books (`AISC_PRUNE_MIN`, existing switch)
+
+`AISC_PRUNE_MIN` (default 130000 chars) passes shorter prompts unchanged. Raising it keeps both requests of a
+small book on the full prompt (shared prefix as in v0.13.0). Work in units of the local solo estimate, 86 books,
+summary + one question (A = cand42 = 2149 s, v0.13.0 = 9418 s = 4.38 A; v0.13.0 needed about 1.4 x, so the edge
+is near 3.1 A):
+
+| threshold (chars) | books on the full prompt | largest full prompt | work / A |
+|---|---|---|---|
+| 350000 | 13 / 86 (15 %) | 83k tokens | 1.16 |
+| 400000 | 26 (30 %) | 96k | 1.38 |
+| 450000 | 34 (40 %) | 103k | 1.54 |
+| 500000 | 38 (44 %) | 125k | 1.64 |
+| 550000 | 47 (55 %) | 136k | 1.91 |
+| 600000 | 52 (60 %) | 136k | 2.08 |
+
+Expected P(no next miss in 95): 0.57 (30 %), 0.61 (40 %), 0.70 (60 %). The price is SLO margin, so it is only
+worth it if the measured TTFT margin stays wide. `c42_h2_k5.25` was stopped after 25 min (kept as
+`c42_h2_k5.25_stopped`); from 05:59: `c42_min600_h2_k4` = cand42 + `-e AISC_PRUNE_MIN=600000`, forced MTP path,
+86 books x [summary + next], time scale 4 (1.3 x the evaluated load); `results/val_c43.log`.
+
+### 05:59 - 07:42: `c42_min600_h2_k4` (cand42 + `AISC_PRUNE_MIN=600000`, 1.3 x the evaluated load) - rejected
+
+| | |
+|---|---|
+| errors / tracebacks | 0 / 0 |
+| TTFT / est | p50 2.37, p90 10.45, **max 12.82**; share within 5 x: 63 %, within 10 x: 88 % |
+| by group | 60 selected requests (books > 150k tokens): median 0.36, max 2.49; 112 full-prompt requests: median 6.41, max 12.82 |
+| TPOT | p50 76 ms, max 197 ms |
+| summaries | 0.3550 vs 0.3490, 0 below 0.6 x (lowest 0.61, `112/0`) |
+| next | 83 / 86 identical to `c37_h2_emul_k2.9`; 2 below 0.6 x: `56/0` (selected, the known one) and **`48/0` (full prompt)**; `49/0` flipped the other way (full prompt) |
+
+- The work estimate (2.08 A x 1.3 = 2.7 A, "below the edge of 3.1 A") was too optimistic: the full-prompt books
+  queue far past the limit, exactly as in v0.13.0.
+- The accuracy argument did not hold either: of the 52 questions answered from the full prompt, 2 differ from
+  the full-prompt answer of cand37 and one of them is below the floor. The 0.1 % measured between c10 / c11
+  runs (same engine, same loads) is not what separates two different runs of a full prompt in general; a
+  near-tie question flips with any change of batching. Next-like questions carry about 1 % per-request risk
+  with or without selection.
+- **Decision: no size threshold; cand42 stays the candidate.** `c42_h2_k5.25` restarted at 07:45
+  (`results/val_c42b.log`, ~10:10).
+
+## 2026-12-17 07:45 - 09:52: cand42 as shipped at the evaluated load (`c42_h2_k5.25`)
+
+172 requests (86 books x [summary + next]), forced MTP path, time scale 5.25.
+
+| | |
+|---|---|
+| errors / tracebacks / `loopguard: disabled` | 0 / 0 / 0 |
+| TTFT / est | p50 0.15, p90 0.33, **max 0.76** |
+| TPOT | p50 26 ms, max 111 ms |
+| guard | 90 guarded rows in 34000 steps |
+| summaries | 0.3521 vs 0.3490 (ratio 1.009), 0 below 0.6 x (lowest 0.73 `136/0`, 0.80 `114/0`) |
+| next | 0.9906 vs 0.9396, 78 / 86 identical, **1 below 0.6 x: `56/0`** (the reproducible one) |
+
+Speed has a very wide margin at the evaluated load. One request below the floor -> the run as measured would not
+pass; not submitted, the user has been asked.
+
+## 2026-12-17 09:55: where the wrong next answers come from, and a rule against it (`scratchpad/dev5/prune.py`)
+
+Position of the wrongly chosen sentence relative to the end of the quoted passage in the book (lab runs, 688
+next questions each; "all distractors" = where the generator put the 2044 wrong options):
+
+| chars after the passage | < -3000 | -3000..0 | 0..800 | 800..1600 | 1600..3000 | > 3000 |
+|---|---|---|---|---|---|---|
+| all distractors | 422 | 690 | 108 | 149 | 268 | 407 |
+| v0 (shipped), 26 wrong | 0 | 7 | 2 | 9 | 2 | 5 |
+| s0, 21 wrong | 0 | 8 | 2 | 5 | 3 | 3 |
+| m0, 24 wrong | 0 | 7 | 0 | 8 | 2 | 7 |
+| t0, 15 wrong | 0 | 6 | 2 | 5 | 1 | 1 |
+
+- The model is never lured by a sentence far before the passage and mostly by one shortly after it (800 - 1600
+  chars after: 6 % of such options are chosen, 4 x the base rate). All three requests below the floor with the
+  shipped setting (`8/2` +697, `48/0` +858, `56/0` +1318) are of this kind: the passage, the correct sentence, and
+  the distractor a paragraph later, all in the kept window. The selection keeps the surroundings of every place
+  the task quotes, i.e. also of each distractor, and with a 6 % skeleton a distractor 50k chars later ends up a
+  few thousand chars behind the passage.
+- New rule (`AISC_PRUNE_QCLIP=3000`): the main quoted place = the strong quote (weight >= 5) that the task text
+  quotes first. Other quoted places within 3000 chars of it are not kept, and the text from the first of them
+  (whole sentences) to 3000 chars is left out of everything, skeleton included; the passage and the sentence
+  after it always stay. `AISC_PRUNE_QTOP=1` additionally keeps only the main place.
+- Offline (`dev5/off5.py`): with QCLIP=0 all 946 prompts are byte-identical to the shipped rule; with QCLIP=3000
+  the 86 summaries and 172 blank prompts are unchanged (one quoted place), 592 of 688 next prompts change; the
+  passage and the correct sentence directly after it are present in 688 / 688; of 1202 distractors within 3000
+  chars 71 remain (merged with the passage or repeated elsewhere), of 862 farther ones 814.
+- Two bugs found by the offline check before any GPU time: taking the heaviest place as "main" picked a
+  distractor in ~10 % of the questions (the passage was cut instead), and a stray match of the task's
+  introduction ("in the book and") can be the earliest place -> the main place must be a strong quote.
+- Lab from 09:59: `p2` (QCLIP=3000), `p1` (QCLIP=3000, QTOP=1); `results/qlab5.log`.
+
+### 09:59 - 10:58: `p2` (QCLIP=3000) on 688 next questions - no gain, rejected
+
+| variant | wrong | below 0.6 x of a full-prompt run (of 344) |
+|---|---|---|
+| v0 (shipped) | 26 | 3 (`8/2`, `48/0`, n1b0 `56/0`) |
+| p2 | 25 | 3 (`32/1`, `87/1`, n1b0 `48/0`) |
+
+- 16 questions are wrong under both rules, 10 were repaired (among them all three old misses), 9 are newly
+  wrong. In 6 of the 16 and in 5 of the 9 the chosen sentence is **not in the prompt at all**: the model does
+  not look the answer up and get lured by what it sees; on a few percent of the questions it is simply close to
+  a tie, and any change of the context moves the decision. The position statistics above described where the
+  generator's distractors are plausible, not a cause.
+- `p1` (QTOP=1) stopped after a few minutes; no selection rule is going to remove this (seven variants, all
+  21 - 26 wrong and 2 - 4 below the floor, except t0 which breaks blank). `dev5/prune.py` is not used.
+- Next: is the tie visible? `qlab/lab_lp.py` records the probabilities of the first generated token (the option
+  letter) under the shipped selection (`v0lp` 688 next, `v0lpb` 172 blank; `results/qlab6.log`). If a small
+  margin marks the questions that go wrong, a uniform rule "answer from the selected prompt; when the first
+  token is a near tie, answer from the full prompt instead" would remove most of the risk at a small cost.
+
+## 2026-12-17 11:01 - 12:03: the near tie is visible in the first token (`v0lp`, `v0lpb`; `qlab/lab_lp.py`)
+
+Shipped selection, 688 next + 172 blank questions, `logprobs=5` on the lab client. The run reproduces `v0`
+exactly (26 wrong, the same 3 below 0.6 x). Gap = probability of the most likely first token minus the second.
+
+| gap below | questions flagged | wrong answers among them (of 26) | below 0.6 x among them (of 3) |
+|---|---|---|---|
+| 0.1 | 8 (1.2 %) | 5 | 1 |
+| 0.2 | 24 (3.5 %) | 9 | 3 |
+| 0.3 | 29 (4.2 %) | 12 | 3 |
+| 0.4 | 41 (6.0 %) | 16 | 3 |
+| 0.6 | 65 (9.4 %) | 19 | 3 |
+
+- The three answers below the floor have gaps 0.06 (`56/0`), 0.11 (`48/0`), 0.12 (`8/2`).
+- Blank answers always start with "The answer is": first-token gap near 1, nothing flagged below 0.5.
+- On the flagged questions the four full-prompt reference runs never disagree with each other.
+
+## 2026-12-17 12:07 - 13:10: second look (`aisc_patches/recheck.py`, `AISC_RECHECK=0.4`), lab run `r4`
+
+Rule: a request that the selection treats as pointed is started from the selected prompt with `logprobs=2`
+added internally. If the gap of its first generated token is below 0.4, the response is generated from the
+complete original prompt and that generation is sent; the first pass is left to finish and is dropped (no abort
+through the engine). At most 2 + 10 % of the pointed requests may take the second look. Client-visible output is
+always one unmodified generation; log-probabilities go out only if the client asked for them.
+
+Implementation: `prune.py` hands `recheck.remember()` the tokenized selection and a closure that tokenizes the
+original prompt; `recheck.py` wraps `AsyncLLM.generate` in the API-server process, looks the request up by a
+signature of its token ids, and holds back outputs until the first one that carries a token (with
+`AISC_FIRST_CHUNK=8` that is the first chunk anyway). Errors inside the wrapper switch it off and requests are
+served from the selection as before.
+
+`r4`: server = cand42 with the development package mounted, forced MTP path; the client sends the 344 original
+next prompts of n3b2 + n1b0 (6 at a time).
+
+| | v0 (cand42) on the same 344 | r4 |
+|---|---|---|
+| wrong | 12 | 16 |
+| below 0.6 x of a full-prompt run | 3 | **0** |
+| second looks | - | 20 (5.8 %), gaps 0.05 - 0.37 |
+| errors / tracebacks | 0 | 0 / 0 |
+
+- All 20 second-look answers have **exactly the score of the full-prompt references** (12 answers changed
+  against v0: the 3 misses repaired, 8 answers now wrong in the same way as the baseline, 1 noise).
+- The gap moves by about 0.1 between runs (`56/0`: 0.06 in the lab, 0.18 here), so the margin stays at 0.4.
+- Latency in this saturated closed loop: 13 of 20 second looks within 1.7 x the solo estimate of the full
+  prompt, but 5 between 4.6 x and 11.6 x: a full prompt is a long job for the deadline order (S = 12). To be
+  measured at realistic load before anything is changed in the scheduler.
+
+cand43 = cand42 + `recheck.py` + `AISC_RECHECK_DEFAULT=0.4` (sha256:41f82e99a08a...). Validation chain from 13:11
+(`results/val_c43b.log`): `c43_h2_k2.9` (forced MTP, 1.8 x load), `c43_def_pub_k1` (own start path),
+`c43_pub_k1.5` (86 books x 6, 3.5 x load).
+
+### `c43_h2_k2.9` (12-17 13:11 - 14:30): accuracy solved, second looks too late under load
+
+86 books x (summary + 1 next), forced MTP path, time scale 2.9 (1.8 x the evaluation load). 0 errors, 0 server
+exceptions, 8 second looks (gaps 0.00 - 0.37).
+
+| | cand41 `c41_h2_k2.9` | cand43 |
+|---|---|---|
+| requests below 0.6 x | (1 - 2 per validation with cand42) | **0** (summary mean ratio 1.004, next 1.019) |
+| TTFT / est p50 / p90 / max | 0.37 / 1.11 / 1.90 | 0.65 / 2.16 / **10.08** |
+| summaries max | 1.90 | 4.68 |
+
+TTFT / est of the 8 second looks: 0.84, 1.13, 1.33, 1.83, 2.48, 3.61, 5.78, **10.08** (`49/0`: 145k tokens,
+1116 s). Cause, from the server log ("KV fetch: 1 waiting to start" for the whole wait): the complete prompt
+shares its first block with the selections of the same book, so it gets a host-store hit and is queued as an
+async KV load. Such a request starts only when the whole prompt fits beside everything running, and the scan
+moves on to the ordinary queue when it does not - every smaller request that arrives meanwhile goes first. The
+deadline order was not involved (gate on only 20 times). The remaining steps of the chain were stopped.
+
+cand44 = cand43 + two changes for the second pass only (`recheck.py`, `edf.py`):
+- its own `cache_salt` -> no prefix hit, an ordinary request in arrival order;
+- `extra_args["aisc_edf_s"] = 2` (`AISC_RECHECK_EDF_S`) -> above the gate its deadline is first arrival +
+  2 x solo of the complete prompt instead of 12 x, which was past the limit.
+sha256:25d5068538e1... Validation from 14:36 (`results/val_c44.log`): `c44_h2_k2.9`, `c44_def_pub_k1`.
+
+### `c44_h2_k2.9` (14:36 - 15:59): second looks on time, everything else late; one second look flips
+
+Same run as `c43_h2_k2.9`, cand44. 0 errors, 0 exceptions, no request in the KV-load queue.
+
+| | cand41 | cand43 | cand44 |
+|---|---|---|---|
+| second looks TTFT / est max | - | 10.08 | **3.13** (0.83 - 3.13) |
+| all requests p50 / p90 / max | 0.37 / 1.11 / 1.90 | 0.65 / 2.16 / 10.08 | 0.54 / 2.56 / 5.72 |
+| summaries p50 / max | - / 1.90 | 0.88 / 4.68 | 1.16 / **5.72** |
+| below 0.6 x | | 0 | **1** (`48/0`) |
+
+- **Prefill is serial.** `--max-num-batched-tokens 2176` is one chunk per step and the request first in the
+  running list takes it, so every request that arrives while a complete prompt prefills (49 - 330 s for these
+  eight) waits for all of it: 19 % of the requests above 2 x. This does not go away at the evaluation load: a
+  request of a 73k-token book (est 39 s) that arrives early in the prefill of a 255k-token second look (290 s)
+  is at 7 x whatever the load. cand44 is therefore not a candidate, and no k = 5.25 run was made.
+- `48/0` (n1b0): the selection answered A (first token 0.64 / 0.27, gap 0.37, the answer of every full-prompt
+  run and of the cand43 second look); the second look of this run answered D. 7 of the 8 second looks have the
+  scores of cand43's. A full prompt is not immune to a near tie either: a second look in the 0.3 - 0.4 band
+  replaces a selection answer that agreed with the full-prompt runs in all 12 flagged cases of the 688-question
+  table (0 misses in 0.2 - 0.4) by another draw.
+
+cand45 = cand44 + (sha256:c2c4d96ae431...)
+- `AISC_RECHECK_DEFAULT=0.3` (4.2 % of the next questions instead of 6.0 %; the three known misses have gaps
+  0.06 - 0.18 over all runs);
+- `edf.py`, step sharing: while a second look prefills and another request prefills behind it (or, as a probe
+  every 5th step, waits), `scheduler_config.long_prefill_token_threshold` is set to one block (1088) for that
+  step, so the second request gets the other half of the step; restored otherwise;
+- `edf.py`, queue: a waiting second look stays behind the other waiting requests until its own deadline
+  (first arrival + `AISC_RECHECK_EDF_S` = 1 x scale x units of the complete prompt), then goes ahead of the
+  cold books.
+Validation from 16:06 (`results/val_c45.log`): `c45_h2_k2.9`, `c45_def_pub_k1`.
+
+### `c45_h2_k2.9` (16:06 - 17:27): cand45 at 1.8 x the evaluation load
+
+0 errors, 0 exceptions, 6 second looks (tau 0.3; the two of cand44 with gaps 0.37 are gone, among them the 255k
+book and the `48/0` flip), step sharing used on > 100 steps (57 probes, 3 admissions on a probe).
+
+| | cand41 | cand44 | cand45 |
+|---|---|---|---|
+| all requests p50 / p90 / max | 0.37 / 1.11 / 1.90 | 0.54 / 2.56 / 5.72 | 0.48 / 2.71 / **3.89** |
+| summaries p50 / max | - / 1.90 | 1.16 / 5.72 | 1.06 / 3.89 |
+| second looks | - | 0.83 - 3.13 | 1.10 - 2.71 |
+| TPOT max (ms) / worst vs solo | 174 / - | 198 / 3.5 x | **371** / 5.1 x (`next/36/0`, 31 tokens; 290 for a 13-token answer) |
+| below 0.6 x (lowest reference) | 1 (`56/0`) | 1 (`48/0`) | **0** |
+
+- TTFT: everything within 4 x at 1.8 x load (limit 5 - 8 x in these units); the price of the second looks is
+  still about 2 x on the worst summary.
+- TPOT: sharing puts prefill on more steps (as `--long-prefill-token-threshold 1088` did on 12-14: 465 ms).
+  Short answers only; 5.1 x the local solo value against a limit of 10 x the (slower, no MTP) baseline.
+- Accuracy, counted against every single reference instead of the lowest one: summary `136/0` scores
+  0.175 - 0.243 over six selected-prompt runs (463 - 646 output tokens) and 0.215 - 0.342 over the five
+  full-prompt references (596 - 1200 tokens; the gold summary is 9400 characters, so the score follows the
+  output length). Pairwise it is below 0.6 x in 20 % of the (run, reference) pairs: 0.6 here, 0.4 in c44,
+  0.2 in c40, 0 in c41 - c43. Two full-prompt references are themselves at 0.63 x of each other. This item
+  alone is worth about 0.8 on the probability of a clean run, for cand42 as well.
+
+Next: `c45_def_pub_k1` (own start path), then `c45_h2_k5.25` (evaluation load, `results/val_c45b.log`).
+
+### Q&A, organizers 12-17 17:47 - 17:51 KST (replies to comments 39 - 42)
+
+- Smaller fixed `--max-model-len` / context range of the final check: "세부 테스트 조건은 비공개" (no answer).
+- "Weight" = every parameter of the checkpoint. Mathematically equivalent BF16 -> BF16 transforms (norm folding,
+  orthogonal transforms): **not allowed**. Changing BF16 values before lossless compression: not allowed.
+- Pre-layer-0 selection: placing selected blocks in another order: **allowed**; inserting a selected block
+  twice: **allowed**.
+- Sparse attention ("추론 시 Attention 연산에 필요한 KV 토큰을 동적으로 선별하고 선택된 토큰에 대해서만
+  Attention 연산"), weights and structure unchanged: **allowed**.
+- Still open: comment 35 (other valid scores if the best one cannot be reproduced). Leaderboard file
+  regenerated 17:18 KST: 30 teams, ours not on it.
+
+### `c45_def_pub_k1` (17:29 - 17:43) and `c45_h2_k5.25` (17:44 - 19:53, evaluation load, **MTP off**)
+
+- `c45_def_pub_k1` (own start path, MTP off, 10 books x 6 at the real rate): 0 errors, 0 exceptions, 2 second
+  looks, TTFT / est max 4.51, TPOT max 223 ms.
+- `c45_h2_k5.25`: the forced MTP trial did not fit this time (another process held 0.58 GiB more of the card
+  at start-up: usable 21.67 GiB, "starting without MTP"), so this is the no-MTP path at the evaluation load.
+  0 errors, 0 exceptions, **0 below 0.6 x** (against the lowest and the mean reference; `136/0` at 0.65),
+  6 second looks at 0.90 - 1.48 x.
+
+| | cand42 `c42_h2_k5.25` (MTP on) | cand45 (MTP off) |
+|---|---|---|
+| TTFT / est p50 / p90 / max | 0.15 / 0.33 / 0.76 | 0.22 / 0.95 / 2.73 |
+| TPOT p50 / max | - / 111 ms | 55 / **556 ms** (7.7 x the 72 ms solo step) |
+
+TPOT: `next/55/0` 556 ms (59 tokens), `next/65/0` 548 (24), `next/1/0` 462 (48) - short answers whose whole
+decode fell into the prefill of a second look: with the cadence of the image (a chunk on every 2nd step with
+MTP, every 3rd without) each of their steps or every other one carries a 1088-token chunk at up to 200k tokens
+of context (about 1.8 s). The limit is 10 x the baseline's TPOT, i.e. roughly 600 - 720 ms in these units:
+too close.
+
+cand46 = cand45 + one rule in the same wrapper (`edf.py`, sha256:569e99629a7a...): while a second look
+prefills and any request decodes, the per-request chunk cap (1088) is on and `local_prefill_interval` is 8
+(`AISC_RECHECK_PSI`) instead of 2 / 3; both are restored as soon as no second look prefills. Expected: a short
+answer meets at most one chunk per 8 steps (about 160 ms with MTP, 280 ms without, at 200k tokens of context),
+the second look loses about half its speed while something decodes.
+Validation from 19:56 (`results/val_c46.log`): `c46_h2_k2.9` (forced MTP), `c46_def_pub_k1`.
+
+### `c46_h2_k2.9` (19:56 - 21:19): TPOT fixed, TTFT worse
+
+0 errors, 0 exceptions, 0 below 0.6 x, MTP on, 6 second looks.
+
+| | cand45 | cand46 |
+|---|---|---|
+| TPOT max | 371 ms (5.1 x) | **174 ms** (3.1 x, summaries only) |
+| TTFT / est p50 / p90 / max | 0.48 / 2.71 / 3.89 | 0.59 / 3.24 / **5.60** |
+| summaries p50 / max | 1.06 / 3.89 | 1.34 / 5.60 |
+| second looks | 1.10 - 2.71 | 1.12 - 3.40 |
+
+The interval is a property of the step, so with it at 8 every other request's prefill also got one chunk per
+8 steps while a second look and a decode coincided.
+
+cand47 (sha256:0690130a6f9b...) = the pacing per request instead: the interval of the image stays (2 / 3); a
+second look that received a chunk while something decodes is skipped by the scheduler for the next
+`AISC_RECHECK_PSI` - 1 = 7 steps through `request.next_decode_eligible_step` (upstream's per-request skip in
+the running loop; the async scheduler writes it only for decoding requests), reset as soon as nothing decodes.
+The 1088-token cap is on only on steps where a second look is eligible. Other requests prefill on the steps in
+between with the whole budget. Validation from 21:22 (`results/val_c47.log`): `c47_h2_k2.9`.
+
+### `c47_h2_k2.9` (21:22 - 22:45) and the choice for the 12-17 slot
+
+cand47: 0 errors, 0 exceptions, 0 below 0.6 x of the lowest reference (`136/0` at 0.58 x of the mean one),
+36+ paced chunks. TPOT max 168 ms, but TTFT / est max **5.66** (summaries 5.66, second looks 1.13 - 5.08):
+a paced second look holds its part of the KV pool for longer and the others wait for the room instead of for
+the prefill. Not better than cand46.
+
+| 1.8 x load, MTP on | cand45 | cand46 | cand47 |
+|---|---|---|---|
+| TTFT / est max (limit about 5 - 8) | **3.89** | 5.60 | 5.66 |
+| TPOT max, vs 72 ms solo (limit 10 x the baseline) | 371 ms, 5.1 x | 174 ms, 3.1 x | 168 ms, 3.0 x |
+| below 0.6 x / errors / exceptions | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| also validated | own start path, evaluation load (MTP off: 2.73, 556 ms) | - | - |
+
+**Submitted: cand45 as v0.14.0** (user, 12-17 21:40: submit before midnight in any case). Reasons: it is the
+only candidate that stays inside both limits at 1.8 x the evaluation load (cand46 / cand47 are past the lower
+TTFT bound there), and the only one measured at the evaluation load and on its own start path. Its known weak
+point is the TPOT of a short answer that decodes during the prefill of a second look (0.5 of the limit with
+MTP, 0.8 without, in local units; a chunk step is relatively cheaper on the A100). `edf.py` in the repository
+is cand45's; the pacing variants are not kept (cand46: interval 8 for the step, cand47: per request).
+
+Build: the cand42 arguments plus `--build-arg AISC_RECHECK_DEFAULT=0.3` (image sha256:c2c4d96ae431...).
+Not covered by a Q&A answer: answering a near-tie request a second time from the complete prompt (one
+unmodified generation is sent). Known open risks: summary `136/0` (score follows output length, about 20 % of
+the (run, reference) pairs below 0.6 x for selected and for full prompts alike), near ties on full prompts.
