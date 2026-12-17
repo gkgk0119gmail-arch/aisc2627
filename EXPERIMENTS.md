@@ -3026,3 +3026,7 @@ Build: the cand42 arguments plus `--build-arg AISC_RECHECK_DEFAULT=0.3` (image s
 Not covered by a Q&A answer: answering a near-tie request a second time from the complete prompt (one
 unmodified generation is sent). Known open risks: summary `136/0` (score follows output length, about 20 % of
 the (run, reference) pairs below 0.6 x for selected and for full prompts alike), near ties on full prompts.
+
+**v0.14.0 pushed 2026-12-17 22:47 KST**: image sha256:c2c4d96ae431... (cand45), manifest digest
+sha256:d178d319c11a0957cff42703d601f7039a1aa2022553739020b3aba39ee15420 (single platform, docker v2, 45 layers),
+release v0.14.0 created by the workflow at 22:47:23 KST, repository commit f730b31.
