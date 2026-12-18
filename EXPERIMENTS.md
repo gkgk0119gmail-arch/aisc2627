@@ -3432,3 +3432,7 @@ book QA (21k - 217k tokens, sample prompt layout, same server as the wider set):
 
 Decision under the user's approval of 12-18 ("ㅇㅇ 통과하면 제출해"; criteria stated to the user: 0 errors, 0
 engine deaths, no stall, selection on summaries only, 0 summaries below the floor): all met -> push cand54 as v0.15.0.
+
+**v0.15.0 pushed 2026-12-18 14:23 KST**: image sha256:894d33c76914... (cand54), manifest digest
+sha256:3742c6cfc0852e78e030fa7091cc856c4355e883437403905af60033c82dbc05 (single platform, docker v2, 45 layers),
+release v0.15.0 created by the workflow at 14:23:44 KST, repository commit 61a6607.
