@@ -40,6 +40,7 @@ class LoopGuard(LogitsProcessor):
         self.calls = 0
         self.every = int(os.environ.get("AISC_LOOPGUARD_LOG", "2000"))
         self.file = os.environ.get("AISC_LOOPGUARD_FILE")          # development: rules re-read from a file
+        self.diag = os.environ.get("AISC_LOOPGUARD_DIAG", "0") == "1"
         self.lab_extra = 0
         self.broken = False
         self.spec = spec
@@ -90,6 +91,17 @@ class LoopGuard(LogitsProcessor):
         row0 = torch.arange(R, device=slot.device) - lp
         draft = ctx.input_ids.long()[(row0[:, None] + 1 + d).clamp(0, R - 1)]
         H = torch.where(d >= 0, draft, committed)
+        V = logits.shape[1]
+        if self.diag:                                               # development: where do out-of-range ids come from
+            bad = (H < 0) | (H >= V)
+            if bool(bad.any()):
+                rows = bad.any(1).nonzero().flatten().tolist()
+                print(f"[aisc] loopguard: out-of-range ids in rows {rows} of {R} (logits {tuple(logits.shape)}) req={req.tolist()} "
+                      f"slot={slot.tolist()} lp={lp.tolist()} tl={tl.tolist()} pl={pl.tolist()} gen_ub={gen_ub.tolist()} first bad (row, position, id, is draft, count): "
+                      f"{[(r, int(idx[r][bad[r]][0]), int(H[r][bad[r]][0]), bool(d[r][bad[r]][0] >= 0), int(bad[r].sum())) for r in rows]}", flush=True)
+        # Token ids are used as scatter indices below: an id outside the vocabulary (a row that is padding, or a
+        # position that holds no token yet) would trip a device-side assert, which kills the engine (2026-12-18).
+        H = H.clamp(0, V - 1)
         valid = idx >= pl[:, None]                                  # generated region
         hit = None
         for n, c in self.rules:

@@ -3030,3 +3030,405 @@ the (run, reference) pairs below 0.6 x for selected and for full prompts alike),
 **v0.14.0 pushed 2026-12-17 22:47 KST**: image sha256:c2c4d96ae431... (cand45), manifest digest
 sha256:d178d319c11a0957cff42703d601f7039a1aa2022553739020b3aba39ee15420 (single platform, docker v2, 45 layers),
 release v0.14.0 created by the workflow at 22:47:23 KST, repository commit f730b31.
+
+## 2026-12-17 23:42 - 12-18 00:09: a mid-size second look instead of the complete prompt? No. (`qlab8`)
+
+Server cand45 without selection and without recheck (forced MTP); the client sends, for the 21 flagged
+questions (first-token gap < 0.4 in `v0lp`) that have full-prompt references, a pointed selection with a
+larger skeleton.
+
+| second-look prompt | mean tokens | below 0.6 x of the full-prompt runs | same score as every reference |
+|---|---|---|---|
+| selection as shipped (`v0lp`, first pass) | 13.7k | 3 (`8/2`, `48/0`, `56/0`) | - |
+| skeleton 33 % (`m33`) | 51k | 2 (`87/1`, `49/0`) | 10 of 21 |
+| skeleton 50 % (`m50`) | 75k | 3 (`8/2`, `48/0` n1b0, `49/0`) | 9 of 21 |
+| complete prompt (`r4`, c43 - c47) | 100 - 255k | 0 in r4 (20 second looks), 1 flip in c44 | 20 of 20 |
+
+A larger part of the book does not converge to the full-prompt answer: 11 (m33) and 10 (m50) of the 21 answers
+differ from the shipped selection's, in both directions. On a near tie only the reference's own context
+reproduces the reference's answer; the second look stays the complete prompt. Not adopted.
+
+Running since 00:10: `c45m_h2_k5.25` (the submitted image at the evaluation load with MTP on;
+`results/val_c45m.log`), the reference for reading the result mail.
+
+### 12-18 00:43: cand48 (prepared, not validated yet)
+
+cand48 (sha256:762480db1f1d...) = cand45 + one rule in the `edf.py` wrapper: while any running request is
+within its first `AISC_RECHECK_YOUNG` = 64 output tokens, a prefilling second look takes no chunk
+(`request.next_decode_eligible_step`, renewed step by step; at most `AISC_RECHECK_HOLD` = 200 steps in a
+row). Unlike cand46 / cand47 the second look is not slowed for the whole time something decodes - only for
+the few seconds a short answer needs, or a long one needs to get past 64 tokens - so the KV room is not held
+longer. Target: TPOT of short answers back to cand42's level (110 - 190 ms) with cand45's TTFT.
+Queued after `c45m_h2_k5.25`: `c48_h2_k2.9`, `c48_h2_k5.25`, `c48_def_pub_k1` (`results/val_c48.log`).
+
+## 2026-12-18 01:28: v0.14.0 result mail — evaluation failed on per-request accuracy only
+
+Mail (pasted by the user 01:28 KST): status failed, **0.058 req/s**, no score recorded. "Only about 30 % of the
+requests passed the per-request accuracy criterion (score >= 0.6 x the reference score); all requests completed
+within the time limit without errors or delay problems. The scores of the answers themselves are markedly lower
+especially in the high-load stages, so the cause is the accuracy of the model itself."
+
+Reading (facts first, then my inference):
+
+- Latency and errors passed for the first time: with prompt selection the server keeps up with the arrivals. 0.058
+  req/s against 0.0415 (v0.13.0, full prompts, 54 % SLO) is then the arrival-bound rate: N ≈ 190 requests in ≈ 3300 s,
+  which agrees with the "total work ≲ 3200 s" target fitted on the v0.13.0 mail.
+- Accuracy: local validation of the same image had 0 requests below the floor on the public sample tasks at every
+  load, the evaluation 70 %. The organizers' sample file states the reason on its first lines
+  (`2627/client/sample_workloads.py`): "This workload is a sample. The questions generated here only illustrate the
+  workload format. The actual evaluation does not consider using these multiple-choice questions as they are." The
+  note names the multiple-choice questions, not the summary. **Every accuracy validation so far ran on tasks the
+  evaluation does not use**, and the selection (33 % skeleton, 6 % for "pointed" tasks) was tuned on exactly them.
+- "Lower especially in the high-load stages": the hidden client has several stages (`STAGE`, `RATE_RPS` in
+  `bench.py`; `summary.json` holds "stage aggregates"). My inference: the high-rate stages carry the many short
+  questions per book (cheap behind a prefix cache, which is what makes a high rate possible), the low-rate ones the
+  summaries; the 30 % that passed would then be mostly summaries. A load-dependent defect of the server is the
+  alternative reading; against it: `c45_def_pub_k1` (public client, real rate = 3.5 x the load on this card) and the
+  two emulations had no request below the floor.
+- Not separable from one number: whether the summaries passed under selection.
+
+Consequences:
+
+1. Prompt selection for anything but a whole-document summary is unusable: the unknown questions need places that
+   a selection cannot be shown to keep. Sparse attention inside the model (allowed since 12-17) was measured on
+   12-16: 4 - 12 % error of the attention output per layer at a third of the tokens, windowed runs 2 - 10 % of the
+   sample requests below the floor - not a safe replacement either.
+2. Complete prompts pass the accuracy criteria (v0.13.0) but the exact server is ~1.4 x short of the load, and the
+   12-16 analysis found no exact lever of that size (prefill at ~50 % of the card's peak, decode-only steps bound
+   by the KV pool).
+3. No candidate is predicted to pass. Submissions stay possible until 2027-01-02 (the public leaderboard closes
+   12-20), so the mails can be used to learn what the hidden tasks tolerate.
+
+**cand49** (sha256:7dd7a995…, built 02:20) = cand45 with `AISC_PRUNE_ONLY=sum` and `AISC_RECHECK=0`; `edf.py` is
+the v0.14.0 file again (the cand48 variant is kept in scratchpad `edf_cand48.py`, never validated). The selection
+is applied only when the task text is a plain request for a summary of the whole document (`is_summary_task`:
+<= 240 characters, starts with "Summarize ..." / "Write a summary ...", no quote, no blank, no question mark, names no
+part / person / aspect); every other request is passed complete. Text check on all 86 books (516 requests):
+86 / 86 summaries selected, byte-identical to cand45's selection; 258 next + 172 blank untouched.
+What it can show in an evaluation: accuracy pass % = whether summaries survive the selection (all other requests
+are exact as in v0.13.0); SLO pass % = how much of the 1.4 x gap the summaries account for. Expected work per book:
+one complete prefill for the questions plus ~0.2 of one for the summary's selection, the summary decodes on a third
+of the KV room -> my estimate is a better SLO share than v0.13.0's 54 % but not 100 %.
+Queued behind `c45m_h2_k5.25`: `c49_def_pub_k1`, `c49_h2_k5.25` (`results/val_c49.log`). The cand48 chain was
+stopped (second look is unused without pointed selections).
+
+## 2026-12-18 01:50 - 02:05: other InfiniteBench tasks (text check), summary selection as a prefix (cand50 / cand51)
+
+User (≈01:55, verbatim): "자 무조건 통과율에 신경써 성능 낮추더라도 ㄱㄱ" (answer to my question whether to push cand49 as
+v0.15.0 after validation), then pasted the rules page asking why we cannot pass. The rules page says the sample
+scenario "uses a subset of tasks from InfiniteBench" and that sample scores may differ from the private scenarios.
+
+**Other InfiniteBench tasks** (public dataset, same revision, downloaded to `data_ib/`, 11 task files; prompts built
+in the sample's layout; `scratchpad/ib_survive.py`, 40 rows per task, v0.14.0 selection settings):
+longbook QA / choice (351 / 229 questions over ~60 / ~50 novels, several questions per book, e.g. "How many children
+does Debbie have?") are not "pointed" (2 of 40), so only the 33 % skeleton is read; dialogue (character behind
+$$MASK$$): 35 %; kv / passkey / number retrieval: pointed, 8 - 18 % kept, the answer string stays; code debug 33 %,
+code run 58 %; math tasks are below the size threshold (untouched). A text check cannot score QA, but a question
+about one fact of a novel answered from a third of the book is the plainest way to get "30 % pass": if the hidden
+stages are of this family (book + several questions), any selection fails them. This fits the mail; it is not
+proven. Consequence unchanged: complete prompts for everything that is not a plain summary.
+
+**Summary selection as a prefix** (`AISC_PRUNE_MODE=pre`): for a plain summary task keep the beginning of the body up
+to the budget (plus the usual verbatim prompt end) instead of the salience skeleton. The kept text is then a prefix
+of the complete prompt (>= 96 % of it is a common prefix on all 86 books), so the summary's prefill is the first part
+of the prefill that the same book's complete-prompt requests need anyway: no extra work, and the summary decodes on
+a third / half of the book's KV room. Cost to measure: the summary no longer sees the rest of the book.
+Rough work per run (my estimate, v0.13.0 = 4580 s, pass needs ≲ 3200 - 3300 s): skeleton hybrid (cand49) ≈ 3900 s,
+prefix hybrid ≈ 3300 - 3550 s if every summarized book also gets complete-prompt questions; both far lower if not.
+
+- cand50 (sha256:dc4ac18a…) = cand49 with `AISC_PRUNE_MODE=pre`, ratio 0.33
+- cand51 (sha256:99881722…) = same, ratio 0.5
+
+Queue: `c45m_h2_k5.25` (running) -> `c49_def_pub_k1`, `c49_h2_k5.25` (`val_c49.log`) -> `c50_h2_k5.25`,
+`c51s_k2.9` (86 summaries only) (`val_c50.log`). Decision data: summaries below the floor / mean ratio per variant,
+TTFT/est and TPOT against `c37_h2_rate_k5.25`.
+
+## 2026-12-18 02:05 - 02:15: wider validation set (InfiniteBench book QA + multiple choice), literature survey started
+
+User (verbatim): "논문 싹다 뒤져서 최근 논문들 인용 많이 된것들 보고 ... 싹다 적용시켜봐", "시간이 없다 획기적으로 넣어서 다음엔
+무조건 통과해야돼". Three survey agents run in the background (query-aware selection with the model's own layers /
+sparse attention; exact serving speed-ups and KV compression; measured accuracy of training-free prompt compression).
+
+`scratchpad/ib_build.py` -> `scratchpad/reqs_ib_qamc.pkl`: 24 novels of 74k - 223k tokens (median 137k, 3.29 M in all)
+from `longbook_qa_eng` / `longbook_choice_eng`, per book up to 4 free-answer questions and 3 multiple-choice
+questions (76 + 47 requests), prompt layout of the sample (system text, "Read the following book ...", the question
+after the book, "Keep your answer within 128 tokens."). `scratchpad/ib_lab.py` sends them book by book with the
+complete prompt or a client-side selection and compares with the complete-prompt runs (share below 0.6 x, mean).
+Queued after `val_c49`: `full_a`, `full_b` (two exact runs: how many requests fall below 0.6 x between exact runs
+on such questions), `v14` (v0.14.0 selection: does it reproduce "30 % pass"?); then `val_c50`.
+This set is still my guess at the hidden tasks, but it is a second, independent task family.
+
+## 2026-12-18 02:12: literature survey 1 (query-aware selection with the model's own layers, sparse attention) — report of a research agent, numbers as the agent read them, not re-checked by me
+
+Model facts checked locally (`models/Qwen3.5-9B/config.json`): 32 layers, every 4th is full attention (8 FA layers,
+16 heads / 4 KV heads x 256), the other 24 are linear attention (gated delta, recurrent state); 1 MTP layer.
+
+- Hybrid-specific: on Qwen3.5-4B (8 FA of 32 layers) the FA layers are 46 % of dense prefill time at 128k and 63 % at
+  256k (same as my 60 % at 130k) -> attention-only methods cap at ~1.3 - 1.75 x. "SuffixReplay" (arXiv 2609.33477):
+  the recurrent state can be rebuilt from the last 128 tokens of true layer inputs with ~100 % of full-prefill
+  quality on Qwen3.5-4B -> long-range information flows through the FA layers only.
+- GemFilter family (arXiv 2409.17422; EHPC 2501.12959; QRHead 2506.09944): layers 0..r (r ≈ 40 - 60 % of depth) over
+  the full prompt, keep the tokens the last token attends to, re-run from layer 0. At 1 - 4 % kept on InfiniteBench
+  (Llama-3.1-8B, via PromptDistill 2503.23274): En.MC 67.3 -> 36.7 - 44.5, En.QA 14.9 -> 11.8 - 12.1, En.Sum 18.9 -> 15.7 -
+  18.1. Nothing measured at 50 - 70 % kept. The selection is per question, so the second pass is not shared between
+  the questions of one book.
+- Block-sparse attention on the FA layers: "Coarse Semantic Blocks" (arXiv 2611.04313, tested on Qwen3.5-4B):
+  whole-model prefill 1.34 x at 128k, 1.75 x at 256k; RULER 84.7 -> 82.7, LongBench-v2 55.7 -> 54.5. SALE (2505.24179,
+  4-bit score estimate): En.QA 15.1 -> 13.2, En.MC 67.3 -> 66.4. Star Attention (2411.17116): InfiniteBench 48.1 -> 46.5.
+- My reading: every lossy method in the literature loses 1 - 3 points on average at its best setting, i.e. it
+  changes the answer of several per cent of the requests. Under "every request >= 0.6 x baseline" with 100+ requests
+  that is a failed run unless the criterion tolerates changed answers - which `iblab` (`full_a` vs `full_b`, `v14`)
+  measures. No method here is exact; none gives 1.4 x on the question requests without that risk.
+
+## 2026-12-18 02:20: literature survey 2 (exact serving speed-ups) — report of a research agent, mostly abstract-level, not re-checked by me
+
+Nothing exact was found that cuts the quadratic prefill work itself; the exact items act on the KV-pool bottleneck
+(long generations blocking the next document's prefill = our decode-only time).
+
+| item | source | what it would buy here | state here |
+|---|---|---|---|
+| layer-wise prefill, each layer's KV streamed to host (LayerKV) | arXiv 2410.00428 | a prefill needs ~one FA layer of KV in the pool (0.3 GB for 130k tokens instead of 2.4 GB) | not built; large change of the runner |
+| drafting from the prompt, verified by the model (prompt lookup, LLMA 2304.04487, CopySpec 2502.08923, vLLM 0.34 suffix decoding) | - | fewer decode steps for copying outputs; vLLM's own figure for long context at concurrency 3 is 1.04 x | not tried; summaries copy little |
+| prefill / decode multiplexed on one GPU (Nexus 2507.06608, MuxWise 2504.14489, semi-PD 2504.19867) | - | decode (bandwidth-bound) beside prefill (compute-bound): 1.3 - 2.2 x goodput reported at short prompts | not built; two concurrent forward passes in vLLM |
+| attention kernel headroom on A100 | FlashAttention-2 2307.08691: 50 - 73 % of peak | at most ~1.2 x on a 130k prefill if we are at 50 % | several kernels tried 12-05..12-09, +5 - 19 % per call |
+| lossless KV compression in the pool (LoomKV 2611.32954, SplitZip 2605.01708) | - | FP8 at 0.85 - 0.87 of raw: 310k -> ~360k tokens, still two books | not built |
+| CPU attention over host KV (SplitVerify 2611.39543, NEO, FastDecode) | A100 + 96 cores: 28.7 tok/s at 128k BF16 KV vs 88 on GPU | decoding requests leave the pool | **built 12-16** (`cpuattn.c/.py`, `AISC_CPUATTN`): exact, no gain on this machine's 18 threads (summary TPOT 227 - 348 ms), projection for 64 cores: decode-only 1350 -> 400 - 500 s; cannot be validated here |
+| skip last-layer work for non-final prompt positions | - | ~1/8 of the FA part | in the image since cand6 (`AISC_DCE`) |
+| KV below 8 bits (KVQuant, TurboQuant study) | 4-bit: 1.7 x capacity, retrieval AUC 43.1 -> 42.3; FP8 itself 45.8 -> 43.1 vs BF16 | approximate | not used |
+| KV eviction (SnapKV, PyramidKV, KVzip, SCBench) | degrade when one context serves several queries | approximate | not used |
+
+Decision metric for the candidates stays the calibrated emulation: v0.13.0's 54 % SLO share corresponds to
+"TTFT <= 26.9 x local solo estimate" in `c37_h2_rate_k5.25`; a candidate whose worst TTFT/est at k = 5.25 stays well
+below that (with complete prompts for the questions) is predicted to pass the SLO under the emulated workload.
+
+## 2026-12-18 02:25: literature survey 3 (measured accuracy of training-free prompt reduction) — report of a research agent, numbers read from arXiv HTML, not re-checked by me
+
+- No paper measures lexical selection at 33 - 66 % kept on 100k+ inputs; published points are at 3 - 100 x reduction.
+  BM25 at 1/3 on LongBench: average 44.0 -> 40.6, single-document QA 39.7 -> 32.3 (LongLLMLingua 2310.06839); 17 % of a
+  novel: 55.8 -> 49.7 (NoCha 2406.16264). Self-Route (2407.16833): only 63 % identical predictions between retrieval
+  and full context -> "same accuracy on average" is not "same answer per request".
+- Target-model attention selection (GemFilter, EHPC, ILRe 2508.17892): average within 1 - 2 points at 5 - 10 x, losses on
+  narrative QA (-6 to -11), summarisation (-1.5 to -8), counting.
+- **Summarisation ROUGE barely tracks coverage**: head truncation costs 0 - 3 ROUGE points even at extreme cuts
+  (InfLLM 2402.04617: En.Sum 24.7 with an 8k window vs 24.3 reading the whole book; Unlimiformer 2305.01625 on
+  BookSum; HELMET 2410.02694). Nothing measured for a first third / half specifically.
+- Unsafe under any selection: key-value / passkey / number retrieval, counting, ordering, multi-hop, comparison.
+
+Consequences: (1) questions stay exact (complete prompt) - confirmed from three sides now; (2) the summary on a
+prefix of the book (cand50 / cand51) is the variant the literature supports, and it shares its prefill with the
+complete-prompt requests; a smaller prefix than a third is plausible for the score but each summary must still stay
+above 0.6 x of its own baseline, so it is decided by the local measurement, not by the papers.
+Queue reordered (`scratchpad/chain_1218.sh`): `c50_def_pub_k1`, `c50_h2_k5.25` (`val_c50.log`) -> `iblab`
+(`full_a`, `full_b`, `v14`) -> `c51s_k2.9`, `c49_h2_k5.25` (`val_c49.log`).
+
+### 02:20 check: `c45m_h2_k5.25` done (cand45 = v0.14.0, evaluation load, MTP on)
+
+172 / 172, 0 errors, 7385 s; summaries 0.3543 (ref 0.3490), next 0.9572 (ref 0.9396), 0 below the floor against
+the lowest reference; TTFT/est max 2.54, TPOT max 498 ms (p50 32). Same picture as the run without MTP: the
+selection path has a large latency margin on the sample tasks - which the evaluation confirmed for latency and
+refuted for accuracy. Kept only as the latency reference for the summary-only candidates.
+Leaderboard file regenerated 12-18 00:54 KST, 11 rows shown (top 10 + one), ours not among them. Q&A: 43 comments,
+nothing new. `c50_def_pub_k1` started 02:19.
+
+### 03:20 check: `c50_def_pub_k1` (cand50: summary on the first 33 % of the book, questions complete; public client, real rate, default path)
+
+60 / 60, 0 errors, 1202 s. Server log: selection "applied to plain summary tasks only", mode pre. Ten summaries:
+mean 0.3870 against 0.3913 of the complete-prompt references (98.9 %), none below 0.6 x (lowest ratio 0.80,
+book 114: 0.332 vs 0.412 - 0.421). TTFT/est max 5.60 (questions 5.55 - 5.60, summaries 2.65) at 3.5 x the evaluated
+load on this card; TPOT max 246 ms. `c50_h2_k5.25` running since 02:47.
+cand52 (sha256 in `docker images`) = same with ratio 0.2 (budget max(20 % of the body, 100k characters)); queued
+last as `c52s_k2.9` (86 summaries only, `val_c52.log`).
+
+## 2026-12-18 06:20 - 06:40: `c50_h2_k5.25` (prefix summaries: one below the floor, latency not better locally); **engine death in `iblab`**
+
+### `c50_h2_k5.25` (cand50, 86 books x [summary on the first 33 % + complete-prompt next question], forced MTP, 02:47 - 05:33)
+
+172 / 172, 0 errors, 9854 s. TTFT/est p50 7.68, p90 23.8, **max 40.0** (summaries p50 2.62 / max 30.9, questions
+p50 12.5 / max 40.0); share within 6 / 8 / 10 / 15 x est: 47 / 53 / 60 / 74 %. TPOT max 238 ms. Next answers: 86 / 86
+identical to the references (complete prompts -> exact). Summaries: mean 0.3460 vs 0.3490 (99.1 %), **1 below the
+floor**: `en_sum/29/0` 0.143 vs 0.33 - 0.36 (0.42 x) - a title-guessing spiral ("This text is **"The Ash-Tree"**? No.
+..."), 1196 tokens; next lowest 0.72 - 0.73 (books 57, 3). The salience skeleton of the same share had none below
+0.76 in `c45m_h2_k5.25` and 0 below the floor in every run so far.
+
+Reading:
+- **No completed v0.13.0-equivalent run exists at k = 5.25** (`c37_h2_rate_k5.25` was stopped after 20 min on 12-16; the
+  "54 % at 26.9 x" figure belongs to `c37_h2_emul_k2.9`). My 02:25 decision rule compared against a run that does not
+  exist - corrected here. And the v0.14.0 mail (0.058 req/s with everything on time) puts the evaluated load factor
+  of the complete-prompt server at 0.058 / 0.0415 ≈ 1.4, i.e. k ≈ 4.1 locally, between the two emulations.
+- This card cannot show the gain of the summary-only candidates: the solo prefill estimates of the 86 books sum to
+  ~9430 s of the ~9800 s of local work, so decode-only time is ~4 % here against ~29 % on the evaluation card
+  (1350 of 4580 s). Locally cand50 is still overloaded at k = 5.25; on the evaluation card my projection stays
+  ~3600 s of work for ~3300 s of arrivals (load factor ~1.1): better than v0.13.0, not a predicted pass.
+- Prefix summaries are less safe than skeleton summaries (1 of 86 below the floor, wider spread).
+
+### `iblab` (cand50 with AISC_PRUNE=0, InfiniteBench book QA / multiple choice, 3 requests at a time, book by book)
+
+`full_a` (05:37 - 06:10): 123 / 123, mc mean 0.801, qa mean 0.075. `full_b` (the same 123 prompts again): 10 answers
+(b00, b01, b02-mc: 9 of 10 outputs identical to `full_a`, none below 0.6 x), then **the engine died** at 06:10:19:
+`ScatterGatherKernel.cu:203 ... index out of bounds` (device-side assert) -> EngineDeadError, HTTP 500 for every
+later request. State at the step: three requests on book b02 decoding together (prompt 134656 / 134656 / 134657
+tokens, all served from the cache: identical prompts of `full_a`, the book fetched from the host store), the third
+one added in that step with 3 copy-on-write block copies (`cow: call #156`), another one 7 tokens into its answer
+(first step in which the repetition guard looks at this batch). Saved: `results/iblab_server/server_crash.log`.
+Suspects: (1) `loopguard.py` `logits.scatter_add_(1, H[:, n-1:], ...)` uses token ids read from
+`all_token_ids` as scatter indices without a range check (the mask only zeroes the values); (2) MTP sampling;
+(3) vLLM's own sampler. One such crash in an evaluation = errors for all later requests.
+Reproduction with `CUDA_LAUNCH_BLOCKING=1` on 6 books started 06:33 (`results/repro1.log`). The queued chain
+(`c51s`, `c49_h2`, `c52s`) was stopped for it.
+
+## 2026-12-18 06:23 - 06:50: the engine death is the repetition guard reading a placeholder draft token; fixed (cand53)
+
+- `repro1` (cand50, AISC_PRUNE=0, `CUDA_LAUNCH_BLOCKING=1`, 6 books, the 29 prompts three times): first pass fine,
+  second pass dies at the same place as `iblab` `full_b` (after 10 answers, the questions of book b02). With blocking
+  launches the error surfaces inside the guard: "loopguard: disabled after error AcceleratorError(device-side
+  assert)" - the try/except catches it, but the CUDA context is already dead.
+- `repro2` (3 books, the guard with a range check and `AISC_LOOPGUARD_DIAG=1` mounted): no death in three passes
+  (14 / 14 each), four diagnostic lines, all the same case: `rows [5] of 6 ... slot=[13, 13, 0, 0, 15, 15]
+  lp=[0, 1, 0, 1, 0, 1] ... first bad (row, position, id, is draft, count): [(5, 134657, -1, True, 1)]`.
+  A request whose whole prompt is in the cache (the identical prompt sent before) enters decoding without a
+  prefill step, so its draft row carries the placeholder id -1; if another request of the batch already has >= 5
+  generated tokens the guard is active and `logits.scatter_add_(1, H[:, n-1:], ...)` gets -1 as an index.
+- In v0.14.0 too (same file). It needs a repeated identical prompt while its KV is still cached plus a second
+  request decoding in the same step; none of my earlier workloads repeats a prompt. No error in the v0.14.0
+  evaluation, so the evaluation did not hit it - but one hit would have turned every later request into HTTP 500.
+- Fix: `H = H.clamp(0, V - 1)` before the scatter (the mask already keeps such rows from changing a logit; the
+  placeholder row's logits are discarded by vLLM anyway). Outputs of the passes after the fix: mc 6 / 6 identical,
+  qa 6 - 8 of 8 identical to the first pass, none below 0.6 x.
+- **cand53** (sha256:dfc5cb2e…) = cand49 (salience skeleton 33 % for plain summary tasks only, everything else
+  complete, no second look) + this fix. Chosen over the prefix variant because the skeleton has had no summary
+  below 0.76 x in four runs and the prefix variant lost one of 86.
+- Running (`scratchpad/chain_1218c.sh`, started 06:50): `iblab2` on cand53 with AISC_PRUNE=0 - `full_c` (an
+  independent complete-prompt run, compared with `full_a`), `full_d` (the repeat that killed cand50), `v14` (v0.14.0
+  selection settings); then as shipped `c53_def_pub_k1` and `c53_h2_k4.1` (`results/val_c53.log`; k = 4.1 is the
+  load factor ~1.4 that the two mails imply for the complete-prompt server).
+
+### 12-18 08:30 - `iblab2` on cand53: exact runs are stable; a second robustness problem (server stall)
+
+- `full_c` (cand53, AISC_PRUNE=0, complete prompts, wider set of 123 requests / 24 novels, 3 requests in flight):
+  n=123, 0 errors, 1907 s, mc mean 0.801, qa mean 0.077. Against the independent run `full_a`: 0 of 123 below
+  0.6 x, multiple choice 47/47 identical, QA 70/76 identical. Two complete-prompt runs agree on this kind of
+  question, so the per-request floor is not at risk from run-to-run noise when nothing is removed.
+- `full_d` (the same requests again, every book now loaded from the host store): 43 answers, 0 engine deaths (the
+  loopguard range check holds), then **the server stalled**: `Running: 0 reqs, Waiting: 3 reqs, Deferred: 3 reqs,
+  KV fetch: 0 waiting to start, 0 in progress, 2 completed waiting, GPU KV cache usage: 99.6%`, GPU 0 %, for 53+
+  minutes until I stopped it. No exception in the log (`results/iblab2_server/server_hang.log`). The stall began
+  right after a 185k-token book finished and 73.7k-token requests were admitted. `v14` on the wider set was not run.
+- Reading of vLLM 0.34 `scheduler.py` (copy in `scratchpad/vsrc/`): host-store loads are asynchronous; a request
+  whose load has finished is promoted in `_handle_blocked_waiting_request`; `--max-num-inflight-kv-loads` is unset
+  in our start line (= no limit on loads that hold blocks at the same time). Hypothesis, not verified: several
+  loads of the same prompt each take their own blocks, the pool fills, and none of the three can get the blocks it
+  still needs.
+- The validation of cand53 as shipped (`chain_1218c.sh`, `c53_def_pub_k1` just started) was stopped by PID to
+  reproduce this first.
+- Running (`scratchpad/repro3.sh`, 08:22): cand53, AISC_PRUNE=0, 9 books x 3 passes, (a) as is and (b) with
+  `VLLM_EXTRA_ARGS=--max-num-inflight-kv-loads=1`; `scratchpad/watch_hang.sh` stops the client after 2 minutes
+  without progress and saves `results/hang_<n>.log`.
+- Both robustness problems (engine death, stall) need the same arrival pattern: an identical prompt sent again
+  while its KV is only in the host store, several requests in flight. The two evaluations so far reported 0
+  errors, so the evaluation has not produced it yet; that is no proof it cannot.
+
+### 12-18 09:15 - `repro3`: the stall is reproducible; a limit of one in-flight host-store load removes it
+
+cand53, AISC_PRUNE=0, 9 books (50 requests), 3 passes, 3 requests in flight, client timeout 420 s, 1 attempt.
+
+| variant | pass 1 (books computed) | pass 2 (books from the host store) | pass 3 |
+|---|---|---|---|
+| a: as is | 50 answers, 711 s | 49 answers + 1 timeout, 479 s | 49 + 1 timeout, 463 s |
+| b: `--max-num-inflight-kv-loads=1` | 50 answers, 717 s | 50 answers, 72 s | 50 answers, 76 s |
+
+- In (a) both repeat passes stalled at the same place (`Running: 0, Waiting: 3, Deferred: 3, 2 completed waiting,
+  pool 99.6 %`) and went on only because the client gave up one request after 420 s (its blocks were freed). With the
+  4-hour client timeout of `iblab2` this was the endless stall. 0 engine deaths in both variants.
+- In (b) no stall. Scores equal in all passes (mc 0.746, qa 0.089 - 0.091; 0 requests below 0.6 x of `full_a`).
+  Answers from loaded KV differ in wording from freshly computed ones in ~10 of 32 QA requests (same score level),
+  multiple choice 18/18 identical.
+- `scratchpad/watch_hang.sh` did not fire: the stats line is printed only when something changes, so there are not
+  12 lines in 135 s during a stall. Not needed after the client timeout was shortened.
+- Side effect of the flag to weigh: with a limit set, vLLM puts requests whose KV can be loaded into a separate
+  queue (`async_kv_waiting`), outside the queue that `edf.py` orders. That changes the admission order under load,
+  which only a full load run can judge. Before choosing, the cause is measured: `repro4` (same run, block
+  accounting logged at every load admission and every refused allocation of a block-holding request,
+  `scratchpad/dev8/edf.py` mounted over the image's file).
+
+### 12-18 09:35 - 10:00 - cause of the stall measured (`repro4`), fix `AISC_LOAD_ROOM` (`repro5`), cand54
+
+- `repro4` (cand53 + block accounting log): a host-store load takes (prompt blocks + 6) blocks at admission
+  (89472 tokens: free 252 -> 163; 148672: 252 -> 109). Upstream admits a load if it fits into
+  free - (reservation of the other in-flight requests) - 1; a parked load's reservation is 0 at that time. At the
+  stall: load of `b07/3` (185024 tokens, 177 blocks) parked, 75 free; load of `b08/0` (73728 tokens, 74 blocks)
+  admitted next to it -> 1 free. After its KV arrived `b07/3` needs 3 more blocks for its last 13 tokens
+  (`alloc FAIL st=WAITING nct=185024 ntok=185037 free 1->1 remaining=3 parked={'b09119aa': 3, '9a20d14b': 0}`,
+  108000+ refused attempts), `b08/0` waits for its turn behind it, nothing is running, so nothing is ever freed.
+  An exact-fit coincidence (the second load must leave fewer than 3 blocks while nothing else runs), hence rare, but
+  final when it happens. The evaluation card's pool is smaller (224 blocks), the rule is the same.
+- Fix (`aisc_patches/loadroom.py`, `AISC_LOAD_ROOM`, default 8 blocks, on by default, 0 = off): while at least one
+  load is parked, `_inflight_prefill_reserved_blocks()` returns upstream's value + 8 x (parked loads + 1). Nothing
+  changes while no load is parked, and the queues are untouched, so the admission order validated so far stays.
+  Chosen over `--max-num-inflight-kv-loads=1`, which moves loadable requests to a queue that `edf.py` does not order.
+- `repro5` (cand53 with the new files mounted, 9 books x 3 passes, client timeout 150 s): 50 / 50 / 50 answers,
+  0 errors, repeat passes 68 s and 72 s (72 / 76 s with the flag, 479 / 463 s with the stall), 0 refused
+  allocations of block-holding requests, 0 engine deaths, scores as before (mc 0.746, qa 0.089 - 0.091).
+- **cand54** (sha256:894d33c7…) = cand53 + `loadroom.py` + its registration in `__init__.py`. Verified in the
+  images: every other patch file, the entrypoint and all AISC_ defaults are identical to cand53.
+- Validation as shipped started 09:56 (`scratchpad/chain_1218d.sh`): `c54_def_pub_k1` -> wider set fresh + 2
+  repeats (3 in flight) + 1 repeat with 6 in flight, then 27 requests of the other InfiniteBench tasks (kv / passkey
+  / number retrieval, code debug / run, math find / calc, dialogue, Chinese QA; `scratchpad/reqs_ib_misc.pkl`)
+  fresh + repeat (`results/iblab3.log`) -> `c54_h2_k4.1` (`results/val_c54.log`).
+  Pass criteria: 0 errors, 0 engine deaths, no stall, selection applied to summaries only, 0 summaries below the
+  floor, question answers at the level of the references.
+
+### 12-18 10:18 - 11:20 - cand54 as shipped: public sample and wider set
+
+- `c54_def_pub_k1` (60 requests, the image's own path on this card): 0 errors, accuracy 0.8491, 0 engine deaths,
+  selection applied 10 times = the 10 summaries (the 50 next / blank requests got the complete prompt), summaries
+  1.010 x of the references with 0 below 0.6 x, TTFT/est max 5.30, TPOT max 212 ms, `AISC_LOAD_ROOM=8` enabled.
+- `iblab3` (forced MTP path, wider set of 123 requests / 24 novels, client timeout 1500 s, 1 attempt):
+
+| pass | in flight | answers / errors | time | mc mean | qa mean | below 0.6 x of `full_a` |
+|---|---|---|---|---|---|---|
+| `full_e1` (books computed) | 3 | 123 / 0 | 1852 s | 0.801 | 0.075 | 0 |
+| `full_e2` (from the host store) | 3 | 123 / 0 | 165 s | 0.801 | 0.076 | 1 (`ib_qa/b23/1`) |
+| `full_e3` | 3 | 123 / 0 | 178 s | 0.801 | 0.076 | 1 (same) |
+| `full_e4` | 6 | 123 / 0 | 170 s | 0.801 | 0.077 | 1 (same) |
+
+  No stall, no engine death in 492 requests (369 of them repeats, the pattern that produced both bugs).
+  Multiple choice: 46 - 47 of 47 answers identical to the references.
+  The flagged request is a wrong answer in every run, the references included: the first 110 characters are
+  the same text, the reference scores 0.033 (one common word with the gold answer "Kristi Finn"), the repeat
+  passes 0.0. Against `full_c` the fresh pass flags another one (`ib_qa/b12/3`, 0.048 vs 0.080, also wrong in
+  all runs; `full_c` vs `full_a` differ there too). So this is wording noise on answers that score about 0,
+  between two exact runs as well; it is not caused by cand54. It does show that a per-request floor relative to a
+  near-zero baseline score can flag any server; v0.13.0 (the same numerical path) passed accuracy in the evaluation.
+- Running: 27 requests of the other InfiniteBench tasks, then `c54_h2_k4.1`.
+
+### 12-18 11:30 - cand54 as shipped: other InfiniteBench tasks (27 requests)
+
+3 rows each of kv retrieval, passkey, number string, code debug, code run, math find, math calc, dialogue, Chinese
+book QA (21k - 217k tokens, sample prompt layout, same server as the wider set):
+- `full_m1` (computed): 27 answers, 0 errors, 1628 s. `full_m2` (from the host store): 27 answers, 0 errors, 28 s.
+- 0 selections applied (none of these is a plain summary task), 0 engine deaths, no stall;
+  `load_room: active (call #1000, 1 parked, ...)` shows the new rule was exercised.
+- Answers are sensible for the retrieval tasks (passkey 3/3 and number string 3/3 contain the right digits, kv 2/3
+  exact and the third names the right pair); repeat outputs identical in 21 of 27, scores equal per task except one
+  dialogue request (0.04 -> 0.02, wrong in both runs - the same near-zero noise as above).
+- Server-wide (wider set + other tasks, 546 requests): `iblab3 done; deaths: 0; selections applied: 0`.
+
+### 12-18 11:31 - 14:20 - cand54 as shipped at the evaluated load (`c54_h2_k4.1`) and decision
+
+86 books x (summary + next), forced MTP path, time scale 4.1 (= load factor ~1.4 the two mails imply).
+- 172 / 172 answered, **0 errors**, 0 non-200, 0 engine deaths / tracebacks, no stall, `load_room` active.
+- Selection: 86 `prune:` lines, none of them "task points at", in a run with 86 summaries; with the same
+  `prune.py` (b75e77c7) the text check of 12-18 selected 86 / 86 summaries and 0 of 258 next / 172 blank. The
+  client's `input_tokens` come from the workload file and cannot show it.
+- Summaries: mean 0.3508 vs 0.3490 (1.005 x), **0 below 0.6 x**, lowest 0.73 x (`en_sum/86/0`).
+- Next: 85 / 86 identical to `c37_h2_emul_k2.9`, mean 0.929 vs 0.940, 1 below 0.6 x: `en_sum_next/48/0` (complete
+  prompt, "D." instead of "A.", 0.09). This is the known near-tie question: it flipped with a complete prompt on
+  12-17 as well (`c42` run, 2 of 52 full-prompt answers differed from cand37). Every exact server that is not
+  bit-identical to the baseline carries ~1 % per-question risk of this kind (12-08 soak: 4 of 430); v0.13.0 had
+  the same path and passed per-request accuracy in the evaluation. Not caused by cand54's changes (scheduling
+  only, the selection does not touch questions).
+- Latency on this card (prefill-bound, not predictive): TTFT/est p50 8.67, max 66.4; TPOT max 208 ms.
+- Repetition guard: 19 guarded rows in 22000 steps.
+
+Decision under the user's approval of 12-18 ("ㅇㅇ 통과하면 제출해"; criteria stated to the user: 0 errors, 0
+engine deaths, no stall, selection on summaries only, 0 summaries below the floor): all met -> push cand54 as v0.15.0.

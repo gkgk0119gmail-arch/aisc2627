@@ -9,6 +9,8 @@ document, the task) are always kept verbatim.
 
 What is kept of the middle part ("body"), in the original order:
 
+  (mode "pre": no skeleton - the beginning of the body up to the budget is kept, so the kept text is a prefix of
+            the complete prompt and its KV blocks are the ones a request with the complete prompt computes anyway.)
   skeleton  an even selection over the whole body: the body is cut into blocks of about BLOCK characters at line /
             sentence ends, grouped into strata, and of every stratum the blocks with the highest salience are kept
             (mode "sal": mentions of the document's frequent proper names; mode "uni": evenly spaced blocks, no
@@ -27,8 +29,16 @@ request is about those places and not about the document as a whole: the skeleto
 max(QRATIO x body, QFLOOR) and every quoted place keeps at least QPAD characters on both sides. Without such
 quotes (a summary, an open question) the full skeleton is used.
 
+AISC_PRUNE_ONLY=sum (cand49): the selection is applied only to a request whose task is a plain summary of the whole
+document (a short task text that starts with "Summarize ..." / "Write a summary ..." and quotes nothing); every other
+request is passed complete and unchanged. Reason: the evaluation of v0.14.0 (2026-12-18) passed the per-request
+accuracy floor for only ~30 % of the requests although the public sample tasks passed locally - the organizers'
+sample file says its questions are not the evaluated ones, so a selection can only be trusted for the one task that
+is about the document as a whole.
+
 Environment: AISC_PRUNE=<ratio> (0 or unset = off), AISC_PRUNE_MODE=sal|uni, AISC_PRUNE_MIN, AISC_PRUNE_FLOOR,
-AISC_PRUNE_HEAD, AISC_PRUNE_TAIL, AISC_PRUNE_BLOCK, AISC_PRUNE_STRATUM, AISC_PRUNE_FOCUS, AISC_PRUNE_LOG=1.
+AISC_PRUNE_HEAD, AISC_PRUNE_TAIL, AISC_PRUNE_BLOCK, AISC_PRUNE_STRATUM, AISC_PRUNE_FOCUS, AISC_PRUNE_ONLY,
+AISC_PRUNE_LOG=1.
 """
 import bisect
 import collections
@@ -42,6 +52,22 @@ LINE_END = re.compile(r"\n+")
 SENT_END = re.compile(r'(?<=[.!?]["”’\')]) +|(?<=[.!?]) +')
 SPECIAL = re.compile(r"<\|[^|>\n]{1,40}\|>|</?think>")       # chat template markers are not text
 NAME = re.compile(r"(?<=[a-z,;:] )[A-Z][a-z]{2,}")
+SUMMARY_TASK = re.compile(r"(?:please\s+)?(?:summari[sz]e|(?:write|give|provide|produce)\s+(?:me\s+)?(?:a|an|the)\s+"
+                          r"(?:\w+\s+){0,2}summary)\b", re.I)
+
+
+PARTIAL = re.compile(r"\b(?:chapters?|parts?|sections?|scenes?|acts?|pages?|paragraphs?|passages?|sentences?|lines?|"
+                     r"characters?|first|second|third|last|final|beginning|ending|end|middle|half|after|before|between|"
+                     r"until|when|where|why|how|who|whom|whose|which|what|only|except|about|regarding|concerning|"
+                     r"focus\w*|role|relationship)\b", re.I)
+
+
+def is_summary_task(task):
+    """A plain request for a summary of the whole document: short, starts with the request, quotes nothing and names
+    no part, person or aspect of the document."""
+    t = SPECIAL.sub(" ", task).strip()
+    return (len(t) <= 240 and '"' not in t and "\u201c" not in t and "____" not in t and "?" not in t
+            and bool(SUMMARY_TASK.match(t)) and not PARTIAL.search(t))
 
 
 class Config:
@@ -64,6 +90,7 @@ class Config:
         self.qfloor = int(g("AISC_PRUNE_QFLOOR", "24000"))
         self.qpad = int(g("AISC_PRUNE_QPAD", "1500"))
         self.qspot = float(g("AISC_PRUNE_QSPOT", "1.5"))          # quote test on the task text alone
+        self.only = g("AISC_PRUNE_ONLY", "")                      # "sum": plain summary tasks only
         self.log = g("AISC_PRUNE_LOG", "0") == "1"
 
 
@@ -188,6 +215,8 @@ def select(text, cfg):
     task = text[ts:]
     tfoc = _focus(bw, task, cfg, cfg.qspot)             # places the task itself quotes
     pointed = bool(tfoc) or bool(_focus(_body_words(text[:h] + " \n " + text[t:ts]), task, cfg, cfg.qspot))
+    if cfg.only == "sum" and (pointed or not is_summary_task(task)):
+        return None, "not a plain summary task"
     if pointed:
         budget = max(int(cfg.qratio * len(body)), cfg.qfloor)
     else:
@@ -198,7 +227,14 @@ def select(text, cfg):
 
     # skeleton: even coverage of the document, independent of the task
     r = budget / len(body)
-    if cfg.mode == "uni":
+    if cfg.mode == "pre":                               # the beginning of the document, up to the budget
+        used = 0
+        for i in range(nb):
+            if used + ends[i] - starts[i] > budget:
+                break
+            keep[i] = True
+            used += ends[i] - starts[i]
+    elif cfg.mode == "uni":
         acc = 0.5
         for i in range(nb):
             acc += r
@@ -229,7 +265,9 @@ def select(text, cfg):
 
     # focus: places quoted by the end of the prompt, strongest first, up to a share of the budget
     foc = [(a, b, w, max(cfg.focus if w >= cfg.strong else 0, cfg.qpad)) for a, b, w in tfoc]
-    if not pointed:                                     # no clear task text: whatever the prompt end quotes
+    if cfg.mode == "pre":
+        foc = []                                        # nothing after the kept beginning (except the prompt end)
+    elif not pointed:                                   # no clear task text: whatever the prompt end quotes
         foc = [(a, b, w, cfg.focus if w >= cfg.strong else 0) for a, b, w in _focus(bw, text[t:], cfg)]
     cap = max(cfg.focus_share * budget, 60000 if pointed else 0)
     foc_chars = 0
@@ -291,4 +329,5 @@ def enable(log):
 
     BaseRenderer._tokenize_prompt = _tokenize_prompt
     log("patch enabled: AISC_PRUNE (ratio %.2f, mode %s, floor %d chars, block %d, focus +-%d; pointed tasks: ratio %.2f, "
-        "floor %d, pad %d)", cfg.ratio, cfg.mode, cfg.floor, cfg.block, cfg.focus, cfg.qratio, cfg.qfloor, cfg.qpad)
+        "floor %d, pad %d; applied to %s)", cfg.ratio, cfg.mode, cfg.floor, cfg.block, cfg.focus, cfg.qratio, cfg.qfloor,
+        cfg.qpad, "plain summary tasks only" if cfg.only == "sum" else "every long prompt")

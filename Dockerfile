@@ -61,6 +61,12 @@ ENV AISC_CPUATTN=${AISC_CPUATTN_DEFAULT}
 # see aisc_patches/prune.py. Nothing inside the model is skipped.
 ARG AISC_PRUNE_DEFAULT=0
 ENV AISC_PRUNE=${AISC_PRUNE_DEFAULT}
+# cand49: AISC_PRUNE_ONLY_DEFAULT=sum applies the selection to plain whole-document summary tasks only; every other
+# request keeps its complete prompt (v0.14.0 failed the per-request accuracy floor on the undisclosed tasks).
+ARG AISC_PRUNE_ONLY_DEFAULT=
+ENV AISC_PRUNE_ONLY=${AISC_PRUNE_ONLY_DEFAULT}
+ARG AISC_PRUNE_MODE_DEFAULT=sal
+ENV AISC_PRUNE_MODE=${AISC_PRUNE_MODE_DEFAULT}
 # cand40: repetition guard as a vLLM logits processor (AISC_LOOPGUARD_DEFAULT=1); see aisc_patches/loopguard.py
 ARG AISC_LOOPGUARD_DEFAULT=0
 ENV AISC_LOOPGUARD_ON=${AISC_LOOPGUARD_DEFAULT}

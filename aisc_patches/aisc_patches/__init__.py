@@ -738,6 +738,12 @@ def register():
     if os.environ.get("AISC_TPOT_GUARD") == "1":  # scheduling only: hold prefill while a decoding request's TPOT has no room
         from . import tpotguard
         tpotguard.enable(_log)
+    try:  # scheduling only: room for parked host-store loads (a stall found 2026-12-18)
+        from . import loadroom
+        if loadroom.enable(_log):
+            _log("patch enabled: AISC_LOAD_ROOM=%s", os.environ.get("AISC_LOAD_ROOM", "8"))
+    except Exception as e:  # noqa: BLE001
+        _log("AISC_LOAD_ROOM not applied: %r", e)
     if os.environ.get("AISC_SJF") == "1" and os.environ.get("AISC_EDF") == "1":  # experimental: deadline order
         from . import edf
         edf.enable(_log)
