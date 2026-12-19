@@ -3754,3 +3754,89 @@ three runs, so they are comparable).
 - Expected (local calibration): ~1.3 x v0.13.0's capacity; latency criterion at the boundary (99 % on time at 10 %
   more load than k=1), multiple-choice flips ~1 % (near ties). Estimated chance of passing both: ~20 - 30 %. The mail
   will tell (a) the share on time at ~1.3 x capacity, (b) whether ~1 % near-tie flips pass the per-request floor.
+
+## 2026-12-19 ~17:40: v0.16.0 result mail — latency passed, per-request accuracy failed
+
+Mail: status failed, 0.0482 req/s. "Only ~33 % of all requests passed the per-request accuracy floor; with no
+errors, every request also passed the latency criterion, so it is not a load / resource problem. In the high-load
+stages the mean accuracy fell to ~5 % of the reference" ("model accuracy itself").
+
+- **Latency: first full pass** (sparse SP=8, complete prompts). ~1.3 x v0.13.0's capacity was enough.
+- Accuracy: 5 % of the reference at high load is not near-tie flips (~1 % locally) - outputs are destroyed, and only
+  under load. v0.14.0 ("worst in the high-load stages"), v0.15.0 (35 %, high load) and v0.16.0 (33 %, high load) all
+  failed this way; v0.13.0 passed both accuracy criteria. Default-on features in all three failing images and absent
+  from v0.13.0: **loopguard** (logits processor that follows MTP draft rows), loadroom (scheduling only), and edf /
+  __init__ changes. Prime suspect: loopguard under MTP with many concurrent decoding requests - the local book-order
+  runs had MTP off and few concurrent decoders, so they never exercised that path.
+- Reproduction `val_conc.sh` (scratchpad): all 86 books truncated to 60k characters, summary + 3 next + 2 blank,
+  516 requests at t=0, MTP forced on (`AISC_MIN_MODEL_LEN=200000`): `conc_c57` (v0.16.0), `conc_c37` (v0.13.0),
+  `conc_c57_nolg` (v0.16.0 with `AISC_LOOPGUARD_ON=0`).
+
+### 12-19 18:10 - ROOT CAUSE of the accuracy failures of v0.14.0 - v0.16.0: the repetition guard (loopguard)
+
+- `val_conc.sh` (430 requests at once, MTP on, 7k-token prompts, summary + multiple choice): v0.16.0, v0.13.0 and
+  v0.16.0 without loopguard all score the same (summary ~0.30, next ~0.97). Not a concurrency bug.
+- `probe_struct.py` (8 prompts whose correct output repeats n-grams: code, table, numbered list, JSON, unrolled C,
+  translations, SQL inserts, HTML), cand57 with / without `AISC_LOOPGUARD_ON`, MTP on, temperature 0: **7 of 8
+  outputs change, several destroyed** - the JSON array is abandoned mid-way ("I cannot complete the JSON array as
+  requested because the output was cut off"), the unrolled matrix code gets `A[0)[2]` / `A[0)(1)`, the SQL inserts
+  become "-- Add 25 more rows following the same pattern", the list gives "1936 squared is 1", the HTML/CSS diverges.
+  150 guarded rows in 2000 steps (vs 28 on the summaries).
+- The 6:4 rule (a 6-gram at most four times) was tuned on summaries only; legitimate structured output repeats
+  6-grams all the time. The hidden evaluation evidently contains such tasks: v0.14.0, v0.15.0 and v0.16.0 (three
+  different approximations, all with loopguard) passed only 30 - 35 % per request; v0.13.0 (no loopguard) passed.
+  The "high-load stage" wording of the mails was probably where those tasks sit, not a load effect.
+- Fix: `AISC_LOOPGUARD_DEFAULT=0` -> image cand58 = cand57 (SP=8, complete prompts) without the guard. The guard is
+  not to be used again in any form that acts on ordinary output.
+- cand58 validation (18:23 - 19:11): structured outputs 8 / 8 identical to v0.13.0 (and to cand57 with the guard
+  off). `c58_k0.9`: 0 errors, 0 tracebacks, peak 22,779 MiB, 2 flips vs `bk_c37_k1` (the same two as
+  `sp8_c56_k0.9`), but 2534 s at 1278 MHz = 3.24 G-cycles against 2.88 for `sp8_c56_k0.9` (cand57 settings), on
+  time <=6.3x 94 % vs 99 %. Output tokens +3 % (4 summaries reach the 1200 cap without the guard vs 2) - too
+  little for 12 %. Repeat runs of one image differ by <= 4 %, so this needs an A/B: `c58_k0.9b` then `c57_k0.9b`
+  (`results/val_book_ab58.log`).
+- A/B result (19:15 - 20:44, same book order, k=0.9, back to back):
+
+  | run | image | G-cycles | ≤6x | max ratio | flips vs bk_c37_k1 | acc ratio |
+  |---|---|---|---|---|---|---|
+  | c58_k0.9b | cand58 (no guard) | 2409 s x 1149 MHz = 2.77 | 90 % | 6.73 | 2 (next/141/2, next/1/1) | 0.992 |
+  | c57_k0.9b | cand57 = v0.16.0 | 2452 s x 1300 MHz = 3.19 | 89 % | 7.03 | 4 (+ next/51/0, sum/146/0) | 0.980 |
+
+  0 errors, 0 tracebacks in both. Without the guard the server is not slower; the 3.24 of `c58_k0.9` was run noise
+  (one image varies 2.77 - 3.24 G-cycles at k=0.9). v0.16.0 passed the evaluation's latency criterion on every
+  request, so cand58 should do the same. cand58's only accuracy loss against the exact v0.13.0 is the same two
+  near-tie next-sentence flips in every sparse run (1.1 %); whether these stay above the per-request floor share
+  is unknown. Candidate for the 12-20 slot: cand58 as v0.17.0.
+- `c58_k1` (20:46 - 21:27): 0 errors, 0 tracebacks, peak 22,391 MiB, 2482 s x 1245 MHz = 3.09 G-cycles, <=6x 91 %,
+  max 6.75 (`c56_k1` / `c37_k1_r3` for comparison: 7.6 for v0.13.0). Flips vs `bk_c37_k1`: 3 - the two near-tie
+  next-sentence questions and **en_sum/14/0: 0.03 vs 0.44, a degenerate loop** ("...? No. This text is **Malorie
+  Blackman's *Noughts & Crosses*? No. This text is ..." to the 1200 cap). A scan of the cand58 runs (40-char
+  substring >= 5 times) finds a second loop: `c58_k0.9` en_sum/79/0 ("...? No, the text is **R. M. Ballantyne's**
+  novel ...? No, ..."), reaching the cap but still 0.22 vs 0.31 (above the floor). No loop in any exact run
+  (bk_c37_k1, c37_k1_r3, and dozens of older runs of en_sum/14/0, all "The Book of Dust") nor in the guarded sparse
+  runs. Mechanism: the far-context sample makes the model unsure of the book's identity and it falls into a
+  "? No, it is X" self-correction loop; the guard used to break these. cand58 loop rate: 2 / 522 requests, 1 below
+  the floor. Repeat `c58_k1b` started 21:30 for more samples.
+- Loops are not new with sparse: a scan of all 6952 unique past outputs (`scratchpad/scan_period.py`, a block of
+  >= 24 chars repeated >= 3 times consecutively) finds 51, every one a loop, all in en_sum - including exact
+  v0.13.0 runs (`conc_c37` en_sum/119/0, older exact images on books 12, 48, 54, 79) and struct probe 5 (the
+  pangram translation loops in its thinking on v0.13.0 too). No loop-free output has even 3 consecutive copies.
+  Sparse prefill moves which books loop (14 under `c58_k1`, never under exact runs of that book).
+- An exact-period rule (ban the start of the 4th copy) would be safe for the outputs we have but, per the
+  2026-12-16 lab, exact-repeat rules (32:1) leave 4 of 7 spirals looping; the spirals vary slightly. Not pursued
+  for now. Option kept for later: the old 6:4,32:1 guard only on requests with prompts >= 32k tokens (the requests
+  sparse touches), so short structured tasks are untouched - risky if the hidden long-prompt tasks include
+  structured output, which we cannot see.
+- `c58_k1b` (21:30 - 22:13): 0 errors, 0 tracebacks, peak 23,149 MiB (server), 2537 s x 1229 MHz = 3.12 G-cycles,
+  <=6x 87 %, max 7.16. Flips vs `bk_c37_k1`: 3 - the same two next-sentence questions and **en_sum/14/0 again a
+  loop** (0.11 vs 0.44). Book 14 loops in both k=1 runs of cand58 and in neither k=0.9 run; it is systematic for
+  this book under sparse prefill, not a rare accident. cand58 below the floor: 1.7 % of requests at k=1 (3 / 174,
+  both runs), 1.1 % at k=0.9.
+
+## 2026-12-20 00:03: v0.17.0 = cand58 pushed
+
+- Image `aisc2627:cand58` (sha256:54a5e9bf...) = v0.16.0 (cand57) with `AISC_LOOPGUARD_DEFAULT=0`; build args as
+  v0.16.0 otherwise (SP=8, PRUNE=0, MTP auto). Tag pushed 00:03:18 KST, manifest digest sha256:11479ed3...,
+  single-platform docker v2 manifest; release v0.17.0 created automatically 00:03:35 KST.
+- Expected from local runs: latency as v0.16.0 (which met the latency criterion on every evaluated request);
+  per-request floor misses 1.1 - 1.7 % of book requests (two near-tie next-sentence flips, one looping summary at
+  k=1). Pass not guaranteed: the required share of requests above the floor is unknown.
