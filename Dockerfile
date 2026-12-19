@@ -51,6 +51,10 @@ ENV AISC_COW_DIAG=${AISC_COPY_SYNC_DEFAULT}
 # An approximation: see aisc_patches/attn_seg.py. The last 4096 prompt tokens and all decode steps stay dense.
 ARG AISC_ATTN_WIN_DEFAULT=0
 ENV AISC_ATTN_WIN=${AISC_ATTN_WIN_DEFAULT}
+# cand56: sampled far-context prefill attention (AISC_ATTN_SP_DEFAULT=<stride>, 0 = exact). Prompts of 32k+ tokens
+# only; the first 1024 and the last 4352 tokens, the last 4096 prompt rows and all decode steps stay dense.
+ARG AISC_ATTN_SP_DEFAULT=0
+ENV AISC_ATTN_SP=${AISC_ATTN_SP_DEFAULT}
 # cand14: per-request TPOT budget in the scheduler (AISC_C14_DEFAULT=1)
 ARG AISC_C14_DEFAULT=0
 ENV AISC_TPOT_GUARD=${AISC_C14_DEFAULT}

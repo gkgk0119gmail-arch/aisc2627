@@ -3436,3 +3436,321 @@ engine deaths, no stall, selection on summaries only, 0 summaries below the floo
 **v0.15.0 pushed 2026-12-18 14:23 KST**: image sha256:894d33c76914... (cand54), manifest digest
 sha256:3742c6cfc0852e78e030fa7091cc856c4355e883437403905af60033c82dbc05 (single platform, docker v2, 45 layers),
 release v0.15.0 created by the workflow at 14:23:44 KST, repository commit 61a6607.
+
+### 12-18 14:25 - local A/B at the same load: v0.13.0 image (cand37) at k = 4.1
+
+`c37_h2_k4.1` (`results/val_c37k41.log`, ~2.7 h): the same 86-book scenario and time scale as `c54_h2_k4.1`, on the
+image that the evaluation measured at 54 % SLO. The difference between the two runs is what cand54's summary-only
+selection saves on this card; together with the v0.15.0 mail it gives one more point of the local-to-A100 relation.
+
+### 12-18 17:29 - `c37_h2_k4.1` (v0.13.0 image) vs `c54_h2_k4.1` (v0.15.0) at the same load; cand55
+
+| run | duration | errors | share TTFT <= 26.9 x est (all / next / summary) | <= 20 x | summaries vs ref | next below 0.6 x |
+|---|---|---|---|---|---|---|
+| `c37_h2_k4.1` (v0.13.0, eval: 54 % SLO) | 10656 s | 0 | 65 % / 72 % / 57 % | 42 % | 0.997, 0 below | 1 (`48/0`) |
+| `c54_h2_k4.1` (v0.15.0) | 9918 s | 0 | **85 % / 79 % / 91 %** | 74 % | 1.005, 0 below | 1 (`48/0`) |
+
+(est = the local solo estimate of the complete prompt; 26.9 x = the slack at which the local emulation matched the
+evaluated 54 %. Comparison at the same k only; the evaluation's own share is not predicted.)
+- **`en_sum_next/48/0` flips to "D." on the v0.13.0 image as well** (0.09 vs 1.0, same 47-token answer): the
+  near-tie question is not a cand54 effect. Both images give it at this load.
+- The selection saves 7 % of the run time here and moves the TTFT shares a lot - but mostly for the summaries
+  (57 -> 91 %); the questions improve only 72 -> 79 % and are now the binding group.
+- Reason found in `edf.py`: the deadline of a waiting request is arrival + S x scale x units(**prompt tokens as
+  given to the engine**). For a selected summary that is a third of the book, so its deadline is far tighter than
+  its real limit (10 x the baseline's solo run of the complete prompt) and it is admitted ahead of the questions
+  that arrived with it.
+- **cand55** (sha256:131b59f8…) = cand54 + full-size deadline: `prune.py` records the estimated complete size of a
+  selected prompt (selected tokens x complete / kept characters) under a key of the selected token ids, and a
+  wrapper of `AsyncLLM.generate` puts it into `sampling_params.extra_args["aisc_full_tokens"]`; `edf.py` uses
+  units(max(prompt tokens, aisc_full_tokens)) for the deadline and keeps the actual size for the solo-time terms.
+  Scheduling only (`AISC_PRUNE_FULL_DEADLINE=1` default, 0 = off). Running: `c55_def_pub_k1`, `c55_h2_k4.1`
+  (`results/val_c55.log`, ~20:40).
+
+**18:25 note - the GPU is shared with the desktop now.** Other processes (Xorg, a browser: 0.4 + 0.1 GiB) hold
+845 MiB at `c55_def_pub_k1` and 1117 MiB at `c55_h2_k4.1`, against 574 MiB in all cand54 runs. KV pool:
+`c54_def_pub_k1` 321,577 tokens, `c55_def_pub_k1` 304,596; `c54_h2_k4.1` 222,994, `c55_h2_k4.1` **203,405 (-9 %)**.
+- `c55_def_pub_k1`: 0 errors, accuracy 0.8481, summaries 0.995 x / 0 below, `full-size deadline #1 (32177
+  selected tokens, complete ~89326)` = the new path works; 1674 s vs 1141 s and TTFT/est max 7.61 vs 5.30 - not
+  comparable (smaller pool, MTP off in both by the image's own choice).
+- `c55_h2_k4.1` runs with a 9 % smaller pool than `c54_h2_k4.1`: a better result would count, a worse one is
+  inconclusive and needs both images at the same fixed pool.
+
+## 2026-12-18 15:48 - v0.15.0 result mail (read 20:50): FAILED on per-request accuracy, 0.0404 req/s
+
+Mail (organizers, verbatim summary): all requests completed without error; only **~35 %** of the requests met the
+per-request accuracy floor; the pass rate was relatively high in the low-load stages, accuracy fell sharply in the
+higher-load stages together with very large latency, "so the main cause is processing delay at high load rather
+than the model's accuracy itself".
+
+| version | what | req/s | errors | accuracy (per request) | latency |
+|---|---|---|---|---|---|
+| v0.13.0 (cand37) | complete prompts | 0.0415 | 0 | passed | ~54 % SLO |
+| v0.14.0 (cand45) | selection on questions too | **0.058** | 0 | ~30 %, "worst in high-load stages" | "no latency problem" |
+| v0.15.0 (cand54) | selection on plain summaries only | **0.0404** | 0 | ~35 %, "worst in high-load stages" | "very large at high load" |
+
+Readings:
+- **v0.15.0 was slower than v0.13.0 in the evaluation** (0.0404 vs 0.0415), although it was 7 % faster locally and
+  moved the local TTFT share from 65 % to 85 %. The local 86-book scenario (one summary + one question per book) does
+  not represent the evaluation. Likely reason: in the evaluation a book carries several requests; a selected
+  summary no longer shares the book's KV with the book's questions, so it adds a third of a book of prefill instead
+  of saving decode room. The summary selection does not pay there.
+- The organizers attribute the accuracy failures to latency at high load. With v0.13.0 the same delay was reported
+  as an SLO failure; now late requests apparently fail the accuracy check (e.g. a client-side time limit that keeps
+  what was streamed so far - my guess, not stated). Either way accuracy and latency are now the same problem:
+  **capacity at the high-load stages**. v0.14.0's 0.058 req/s ("no latency problem") says the arrival rate is at
+  most ~0.058 req/s; the complete-prompt servers do 0.040 - 0.042: ~1.4 x short, as estimated on 12-16.
+- I had read v0.14.0's failure as an effect of the selection on questions only; the same "high-load stage" pattern
+  in v0.15.0 (questions exact) shows that part of it was load as well.
+
+Consequences:
+- cand55 (= cand54 + full-size deadline) is not a submission candidate: it keeps the summary selection, and the
+  local scenario that would judge it has just been shown not to predict the evaluation.
+- New local benchmark needed before any further submission: books with several questions each (InfiniteBench
+  book QA / MC + a summary per book, `reqs_ib_qamc.pkl` books), staged arrival rates rising to overload, scored
+  like the evaluation (answers late past a limit count as failures). First check that it reproduces the ordering
+  of the mails (v0.14.0 fastest, v0.13.0 slightly ahead of v0.15.0), then measure a plain vLLM baseline on it.
+
+`c55_h2_k4.1` (finished 20:50, pool 203k tokens vs 223k for cand54): 0 errors, same answers as cand54 (summaries
+1.005 x, next 85 / 86 identical, the same `48/0`), 10903 s vs 9918 s, TTFT share <= 26.9 x est 71 % (next 72 %,
+summaries 70 %) vs 85 % (79 / 91 %). Worse, with a 9 % smaller pool - not conclusive, and moot after the mail.
+
+### 12-18 21:00 - eval-shaped local benchmark (`scratchpad/val_book.sh`), first check: does it reproduce the mails?
+
+The organizers' client (`2627/client/bench.py`) sends a stage's requests **book after book** (summary, then that
+book's questions), Poisson arrivals. My load runs since 12-14 used `ORDER=shuffle` with one question per book: no
+locality between a summary and its questions, which is exactly where the summary selection costs (a selected
+summary shares no KV with the questions that follow it). New benchmark: 29 books (every third of the 86), summary +
+3 next + 2 blank per book (174 requests), `ORDER=book`, RATE 0.1 / 2.9, forced MTP. Runs: `bk_c37_k2.9`
+(v0.13.0), `bk_c54_k2.9` (v0.15.0), `bk_c45_k2.9` (v0.14.0), `results/val_book.log`. Valid only if the ordering
+of the mails comes out: v0.14.0 fastest (0.058), v0.13.0 slightly ahead of v0.15.0 (0.0415 vs 0.0404).
+
+`bk_c37_k2.9` (v0.13.0, book order, 174 requests, RATE 0.1 / 2.9): 0 errors, 4262 s, req/s 0.0408 = the arrival
+rate, TTFT/est max 4.4 (p50 0.40), prefix hit rate ~80 %: **not overloaded at all** - at this rate the server keeps up
+easily, so the run cannot separate the images. The evaluation's failures sit in its high-load stages, whose rate is
+higher. Stopped the chain (`bk_c54_k2.9` had just started), restarted at RATE 0.1 / 1 (`bk_*_k1`, arrivals
+over ~1740 s) to measure each image's sustained capacity on this shape: cand37, cand54, cand45.
+
+### 12-19 00:50 - capacity on the book-ordered shape (RATE 0.1, k = 1): v0.13.0 vs v0.15.0
+
+| run | duration | req/s | TTFT/est p50 / max | > 10 x est | mean TTFT sum / next / blank | prefix hit (ext.) | pool |
+|---|---|---|---|---|---|---|---|
+| `bk_c37_k1` (v0.13.0) | 3569 s | **0.0488** | 6.44 / 11.3 | 14 of 174 | 736 / 737 / 717 s | 79.1 % (10.4 %) | 216k |
+| `bk_c54_k1` (v0.15.0) | 3608 s | **0.0482** | 9.27 / 13.6 | 64 of 174 | 95 / 970 / 991 s | 67.7 % (6.8 %) | 213k |
+
+- 0 errors, 0 engine deaths in both; accuracy 0.8615 / 0.8654 (scores at the level of each other).
+- **Same direction as the mails**: v0.15.0 slightly below v0.13.0 (-1.2 % here, -2.7 % in the evaluation) although
+  it prefills far fewer summary tokens; the prefix hit rate drops 79 -> 68 %: the selected summary no longer warms
+  the book for its questions, which then pay the full book themselves. Summaries become fast (95 s), questions
+  slow (970 s): 64 requests above 10 x instead of 14.
+- `bk_c45_k1` (v0.14.0, expected clearly fastest) running. If it comes out on top, the benchmark reproduces the
+  ordering of all three mails and is the yardstick from here on.
+
+### 12-19 01:40 - `bk_c45_k1` (v0.14.0): the book-ordered benchmark reproduces all three mails
+
+| run | req/s (RATE 0.1 offered) | duration | > 10 x est | mails |
+|---|---|---|---|---|
+| `bk_c45_k1` v0.14.0 | **0.0994** (keeps up) | 1750 s | 0 | 0.058, "no latency problem" |
+| `bk_c37_k1` v0.13.0 | 0.0488 | 3569 s | 14 | 0.0415, SLO ~54 % |
+| `bk_c54_k1` v0.15.0 | 0.0482 | 3608 s | 64 | 0.0404, high-load collapse |
+
+- Ordering and character match the mails: the selection on every request (v0.14.0) keeps up; the two servers that
+  read whole books are capacity-bound, v0.15.0 a little worse. **This is the yardstick from now on.**
+- Against `bk_c37_k1`, v0.14.0 has 0 requests below 0.6 x on these sample-style tasks (139 / 145 questions
+  identical) while the evaluation failed ~70 %: the hidden tasks are not the sample's (as concluded on 12-18).
+- Calibration: v0.13.0 needs 0.0994 / 0.0488 = 2.0 x here but 0.058 / 0.0415 = 1.4 x in the evaluation, so the
+  evaluation's high load corresponds to RATE 0.1 / ~1.47 on this card. Running `bk_c37_k1.47` to check that
+  v0.13.0 there shows the evaluation's picture (overloaded, roughly half of the requests late).
+- Where v0.13.0's time goes on this shape: one cold prefill per book (prefix hit 79 % = the other five requests
+  reuse it); the solo-prefill estimates of the 29 books sum to ~3030 s of the 3569 s run. So it is prefill-bound,
+  and the quadratic (attention) part of the estimate is ~60 % of a 130k-token prefill on this card. A pass needs
+  ~1.4 x cheaper book prefill, or an approximation that every request of a book shares and that keeps the
+  per-request floor on the hidden tasks.
+
+`bk_c37_k1.47` (calibration, RATE 0.068): 0 errors, 3096 s for arrivals over ~2560 s, req/s 0.0562 of 0.068
+offered, TTFT/est max 7.2 (p50 2.0). Mildly overloaded; the evaluation's ratio (v0.14.0 / v0.13.0 duration 1.4)
+lies between k = 1 (2.0) and k = 1.47 (1.12), i.e. roughly k = 1.2. The evaluation is staged, so its high-load stage
+is harsher than its average; k = 1 is the stress point to optimise against.
+
+Next (02:38): `dg_c37_k1` = `bk_c37_k1` again with `scratchpad/sampler.py` recording every second the engine's
+running / waiting counts, prompt and generation token counters and the GPU utilisation
+(`results/samp_dg_c37_k1.jsonl`): how much of the overloaded time is prefill, decode-only with requests waiting,
+or idle with requests waiting. Exact levers can only take the last two.
+
+### 12-19 03:35 - `dg_c37_k1` (instrumented repeat of `bk_c37_k1`) and clock normalisation
+
+- Same image and scenario as `bk_c37_k1`, but 3082 s instead of 3569 s (req/s 0.0565 vs 0.0488): the 3090's sustained
+  SM clock differs between runs (hostmem samples: mean 1058 vs 1183 MHz). Duration x mean clock: 3.77 vs 3.65
+  G-cycles (3 % apart). **Local A/B comparisons must be clock-normalised** (or interleaved); raw durations vary
+  ~15 % with the card's temperature. Normalised: `bk_c54_k1` 4.34 G-cycles = **+17 % against v0.13.0**, which is
+  the evaluation's direction; `bk_c45_k1` 2.12 (arrival-bound).
+- All `bk_*` runs started **without MTP** ("MTP engine short ... a fixed pool may take 4.63 GiB, not enough"): the
+  desktop holds ~760 MiB of the card. The evaluation runs with MTP. The shape is prefill-bound, so this mostly
+  affects decode time, but it is a difference to keep in mind.
+- Per-second samples (`results/samp_dg_c37_k1.jsonl`): requests were waiting in 2997 of 3131 s; in none of those
+  seconds was the GPU below 30 % utilisation. Generation advanced in 1598 of the waiting seconds (26.5k of 28.4k
+  tokens generated while others waited). Without MTP each generated token is a decode step for its row; at 1 - 3
+  decoding rows and ~45 ms per step that is roughly 20 - 30 % of the GPU time, the rest is prefill.
+- Consequence: there is no idle time to recover. Exact levers are limited to (a) cheaper decode steps (MTP on, as on
+  the A100; decode rows riding in prefill steps), worth at most the ~20 - 30 % decode share, and (b) faster prefill
+  kernels. The 1.4 x needed for the evaluation is at or beyond the sum of both.
+
+### 12-19 03:36 - 04:30 - sparse prefill attention, accuracy test (`sp_lab.sh`)
+
+- First attempt ran on cand37, which predates `AISC_ATTN_SP` (no "attn_sp ... ON" line): it was one more exact run
+  of the wider set (kept as `full_x37`): 1781 s, mc 47 / 47 at 0.801 (46 identical), qa mean 0.076, **3 of 76 QA
+  below 0.6 x of `full_a`** (`b12/3`, `b19/3`, `b23/1`, all wrong answers scoring ~0.03 - 0.08 in every run). So two
+  exact servers already differ on ~4 % of these free-form QA requests under the per-request rule, purely through
+  wording of wrong answers with near-zero scores. Any comparison on this set must count those as noise.
+- Restarted 04:27 on cand54 with `AISC_PRUNE=0 AISC_ATTN_SP=4` (log: "sampled far-context prefill attention ON:
+  every 4-th token (weighted) beyond the first 1024 and the last 4352 tokens; dense for the last 4096 prompt tokens
+  and all decode steps"): wider set + other tasks, against `full_a` / `full_c` / `full_m1`.
+- (Process note: an earlier kill used `pgrep -f` with a pattern that was also in the killing command's own line and
+  ended that shell; the test was then stopped by explicit PIDs. Kill by PID only.)
+
+### 12-19 05:15 - sparse prefill SP=4, accuracy result (`results/splab4.log`)
+
+- cand54 + `AISC_PRUNE=0 AISC_ATTN_SP=4`, 0 errors, 0 engine deaths. Wider set 123 / 123 in 1427 s against 1781 -
+  1907 s for exact runs (~1.25 - 1.3 x, not clock-normalised).
+- MC: 0 of 47 below 0.6 x (46 identical answers). QA mean 0.076 (exact 0.075); below 0.6 x: 3 against `full_a`
+  (`b03/0` 0.049 -> 0.026, `b04/2` 0.217 -> 0.109, `b23/1`), 4 against `full_c`. Exact-vs-exact noise is 3 / 76.
+  The answers are the same content in other words (`b04/2` names the right book in both; the scorer penalises the
+  longer phrasing). Exact runs show the same effect (`b19/3` full_x37 0.074 vs 0.211 for the same answer).
+- Other tasks (27): 2 below against `full_m1` (dialogue `m23` 0.04 -> 0.026, math_calc `m19` 0.02 -> 0.0: near-zero
+  wrong answers); code_debug `m11` 0 -> 0.086; retrieval (kv, passkey, number_string) identical.
+- Verdict: accuracy within the exact-run noise on these sets. Speed on the book-ordered benchmark next
+  (`sp4_c54_k1`, compare G-cycles with `bk_c37_k1` 3.77 / `dg_c37_k1` 3.65).
+
+### 12-19 06:05 - `sp4_c54_k1`: sparse prefill SP=4 on the book-ordered benchmark
+
+cand54 + `AISC_PRUNE=0 AISC_ATTN_SP=4`, k=1, same scenario as `bk_c37_k1` (MTP trial fell back to no-MTP in all
+three runs, so they are comparable).
+
+| run | dur | mean SM MHz | G-cycles | TTFT/est p50 / max | share <= 3x / 6x / 10x est | acc |
+|---|---|---|---|---|---|---|
+| `bk_c37_k1` v0.13.0 | 3569 s | 1071 | 3.82 | 6.44 / 11.3 | 32 / 49 / 92 % | 0.8615 |
+| `dg_c37_k1` v0.13.0 | 3082 s | 1195 | 3.68 | 2.46 / 8.2 | 56 / 71 / 100 % | 0.8626 |
+| `bk_c54_k1` v0.15.0 | 3608 s | 1211 | 4.37 | 9.27 / 13.6 | 37 / 41 / 63 % | 0.8654 |
+| `bk_c45_k1` v0.14.0 | 1750 s | 1228 | 2.15 | 1.15 / 6.3 | 85 / 99 / 100 % | 0.8683 |
+| **`sp4_c54_k1`** | 2531 s | 1181 | **2.99** | 2.23 / 6.8 | 61 / 92 / 100 % | 0.8525 |
+
+- 0 errors, 0 engine deaths, req/s 0.0687 (v0.13.0 0.0488 / 0.0565). Clock-normalised **1.23 - 1.28 x** less work
+  than v0.13.0; the ~1.4 x estimated for a full pass is not reached, but the TTFT tail is far better than either
+  v0.13.0 run.
+- Per-request accuracy against both exact runs: **1 of 174 below 0.6 x**: `en_sum_next/51/0` (192,894 tokens),
+  multiple choice, exact runs (c37 x2, c54, c45) all answer B (correct, 1.0), sparse answers C (0.08). 139 / 174
+  identical outputs (exact vs exact: 154 / 174, 0 below). So sparse attention does flip a long-context answer here.
+- Image `aisc2627:cand56` built (sha256:47709cb3…): cand54 code (patch files identical), Dockerfile gains
+  `AISC_ATTN_SP_DEFAULT` (set 4), `AISC_PRUNE_DEFAULT=0`. The unused cand55 prune/edf changes were reverted
+  (diff kept in scratchpad `cand55_prune_edf.diff`).
+- Next: first-token probabilities of the flipped request on cand56 and cand37 (`scratchpad/probe_mc.py`): a near tie
+  in the exact model would make it the same class as the ~1 % run-to-run flips seen in the soaks of 12-08.
+- Probe 07:56 (`results/probe_mc.log`, solo requests, temperature 0, top-5 first-token probabilities):
+  `en_sum_next/51/0` cand56 (sparse) B 0.491 / C 0.382 / D 0.110, cand37 (exact) B 0.475 / C 0.370 / D 0.136.
+  Both answer B solo; the sparse model's distribution is within ~0.02 of the exact one. The flip in `sp4_c54_k1`
+  is a near tie (margin ~0.1) decided by the execution path under load (cached book prefix, chunking), the same
+  class as the ~1 % run-to-run flips of the 12-08 soaks. `/51/1` (A 0.60 vs 0.66) and `/51/2` (B 0.87 vs 0.90)
+  also match.
+- Gap found: no sparse run so far had MTP active (the local card always falls back; the eval card runs MTP).
+  `val_book_mtp.sh` (scratchpad): books 29,51,43,92,33,146,89,4 (all < 200k tokens), k=1, `AISC_MIN_MODEL_LEN=200000`
+  so MTP stays on locally: `mtp_c56_b8` (cand56) then `mtp_c37_b8` (cand37) for the per-request comparison.
+
+### 12-19 08:32 - sparse with MTP on (`val_book_mtp.sh`, books 29,51,43,92,33,146,89,4, k=1, MIN_MODEL_LEN 200000)
+
+| run | dur | req/s | TTFT/est max | share <= 3x | acc | MTP |
+|---|---|---|---|---|---|---|
+| `mtp_c37_b8` exact | 854 s | 0.0562 | 4.4 | 69 % | 0.8864 | on, mean acceptance 1.68 |
+| `mtp_c56_b8` cand56 | 695 s | 0.0691 | 3.5 | 83 % | 0.8697 | on, mean acceptance 1.68 |
+
+- Both 0 errors, one engine init each, no traceback: sparse + MTP runs cleanly. 1.23 x shorter (raw).
+- Per request: 39 / 48 identical; summaries 0.318 -> 0.343 (better); blanks 1.0 / 1.0; **next 1.0 -> 0.958: again
+  book 51** (`en_sum_next/51/0` of this scenario, exact B correct, sparse D, 0.0 -> below the floor). Two of two
+  book-order scenarios flip one book-51 multiple-choice question; exact-vs-exact runs flip none of 174.
+- Why solo and loaded runs differ: `attn_seg.py` picks the sampling phase as `st["uses"] % SP`, a global call
+  counter, so which far tokens are sampled depends on the server's history. Outputs of the sparse server are
+  therefore not reproducible across scenarios, and near-tie questions (book 51: B 0.47 / C 0.37 even exact) can go
+  either way.
+- Estimated rate: ~1 - 2 % of long-context multiple-choice answers flip (1 / 174, 1 / 48). Whether the evaluation
+  tolerates that is unknown: v0.13.0 passed both accuracy criteria with exact serving (whose local run-to-run flip
+  rate is ~0 - 1 %), v0.12.0 failed with ~8 % below the floor.
+- Decision 08:40: not pushed automatically. The criterion given to the user was "no accuracy risk", and this is a
+  measured, reproducible risk; asked the user whether to spend the 12-19 slot on cand56 as a measurement.
+
+### 12-19 09:19 - `sp8_c56_k1`: SP=8 on the book-ordered benchmark
+
+- 0 errors, 0 tracebacks, 2383 s at 1205 MHz = **2.87 G-cycles** (SP=4 2.99, v0.13.0 3.68 - 3.82): only 4 % more
+  than SP=4. TTFT/est max 5.8, 100 % <= 6x. acc 0.8629.
+- Per request: 142 / 174 identical to the exact runs; 1 below the floor, `en_sum_next/141/2` (1.0 -> 0.18), a
+  different book than SP=4's flip (book 51 is correct here). Same rate, different question: consistent with
+  history-dependent sampling deciding near ties.
+- Conclusion: far-context attention is no longer the bottleneck after SP=4; the sparse lever saturates at
+  ~1.3 x. The rest of a book's prefill (MLP, linear-attention layers, the dense recent window) dominates.
+
+### 12-19 10:06 - `c56_k1`: the cand56 image itself (defaults only) on the book-ordered benchmark
+
+- 0 errors, 0 tracebacks, peak 22,520 MiB server, 2444 s at 1224 MHz = **2.99 G-cycles** (same as `sp4_c54_k1`:
+  the measurement repeats). TTFT/est max 6.0, 99 % <= 6x. acc 0.8570.
+- 141 / 174 identical to the exact runs; 1 below the floor: `en_sum_next/141/2` again (as with SP=8), book 51 correct
+  this time. Three sparse runs, three single flips, each on a near-tie question of a long book.
+- Reference for the accuracy risk: between the exact images c7 and c8 (12-08 soaks) 6 of 430 next / blank answers
+  flipped (1.4 %), and the exact v0.13.0 later passed both accuracy criteria in the evaluation. The sparse flip rate
+  (0.6 - 2 %) is of the same order.
+
+### 12-19 10:21 - solo prefill timing and the SLO calibration for cand56
+
+- Solo cold TTFT (`results/ttft_solo.log`, same card, ~1200 MHz at start): book 29 summary (196,417 tokens) exact
+  92.5 s -> sparse 64.9 s (1.43 x); book 4 (136,107) 60.7 -> 46.6 s (1.30 x). With sparse on, the cost is flat at
+  ~0.33 ms / token: the remaining prefill is the per-token part (MLP, linear-attention layers), not attention. No
+  more to gain from attention approximations (SP=8 confirmed: +4 %).
+- Calibration of the local SLO threshold with the three mails at k=1: v0.14.0 "no latency problem" with local
+  TTFT/est max 6.27 (99 % <= 6x); v0.13.0 46 % late with 49 - 71 % <= 6x (two runs). So the evaluated limit is
+  roughly 5 - 6.3 x the local exact-solo estimate. cand56: max 6.0 (`c56_k1`) and 6.8 (`sp4_c54_k1`), 99 % / 92 %
+  <= 6x: at the boundary, a pass of the latency criterion is plausible but not assured.
+- The worst ratios are whole long books (40, 29, 43; all six requests ~5.9 - 6.8 x) that wait ~1,600 s behind other
+  books: capacity, not ordering.
+- Next: `c56_k0.9` (10 % more load) for the sensitivity of that margin.
+- `c56_k0.9` (11:08, 10 % more load): 0 errors, 0 tracebacks, 2.99 G-cycles, TTFT/est max 6.7, 88 % <= 6x (k=1: 99 %),
+  72 % <= 5x. The margin is thin: at the calibrated 5 - 6.3 x limit, 10 % more load than k=1 costs ~10 - 25 % of
+  the requests.
+
+### 12-19 12:03 - third v0.13.0 run (`c37_k1_r3`) and the threshold calibration again
+
+- 0 errors, 2911 s at 1257 MHz = 3.66 G-cycles (the three cand37 runs: 3.82 / 3.68 / 3.66). TTFT/est max 7.6.
+
+| run | <=4x | <=5x | <=5.5x | <=6x | <=6.3x | <=7x | max |
+|---|---|---|---|---|---|---|---|
+| `bk_c37_k1` | 39 % | 45 % | 48 % | 49 % | 49 % | 56 % | 11.32 |
+| `dg_c37_k1` | 66 % | 69 % | 70 % | 71 % | 72 % | 79 % | 8.21 |
+| `c37_k1_r3` | 67 % | 71 % | 72 % | 72 % | 79 % | 94 % | 7.60 |
+| `bk_c45_k1` | 95 % | 98 % | 99 % | 99 % | 100 % | 100 % | 6.27 |
+| `sp4_c54_k1` | 64 % | 84 % | 87 % | 92 % | 95 % | 100 % | 6.80 |
+| `c56_k1` | 70 % | 88 % | 92 % | 99 % | 100 % | 100 % | 6.03 |
+| `c56_k0.9` | 60 % | 72 % | 81 % | 88 % | 93 % | 100 % | 6.69 |
+| `sp8_c56_k1` | 79 % | 93 % | 97 % | 100 % | 100 % | 100 % | 5.81 |
+
+- The mails say v0.14.0 was entirely on time (needs a limit >= 6.3x if local k=1 = evaluation) and v0.13.0 was 54 %
+  on time (local k=1 gives 49 - 79 % at 6 - 6.3x, mean ~66 %). The two do not fit one limit at k=1: for a
+  capacity-bound server the evaluation is somewhat harsher than local k=1 (closer to k=0.9), while an arrival-bound
+  one (v0.14.0) is on time in both. Under that reading cand56 lands near `c56_k0.9`: ~88 - 93 % on time, i.e. a
+  full latency pass is possible but less likely than not. Estimated chance of passing both criteria: ~20 - 30 %.
+
+### 12-19 13:30 - `sp8_c56_k0.9`: SP=8 at 10 % more load
+
+- 0 errors, 0 tracebacks, 2.88 G-cycles. On time: <=5x 85 %, <=6x 97 %, <=6.3x 99 %, max 6.39 (SP=4 at k=0.9: 72 /
+  88 / 93 %, max 6.69). The 4 % less work buys a visibly better tail at this load.
+- Flips against the exact run: 2 of 174 (`en_sum_next/1/1` 1.0 -> 0.24, `en_sum_next/141/2`); SP=8 so far 1 + 2 of
+  348, SP=4 1 + 1 + 1 of 522 (+ 1 / 48). Slightly more flips for a better latency margin.
+- Next: `mtp_sp8_b8` (MTP on, 8 books) so that an SP=8 image could also be submitted.
+- `mtp_sp8_b8` (13:47, SP=8, MTP on, 8 books): 0 errors, one engine init, speculative decoding on, no traceback,
+  682 s (SP=4 695 s, exact 854 s). 39 / 48 identical to `mtp_c37_b8`; 1 below the floor, the same book-51
+  question as SP=4. Image `aisc2627:cand57` = cand56 with `AISC_ATTN_SP_DEFAULT=8` (same code, only that default).
+
+## 2026-12-19 16:01 KST: v0.16.0 = cand57 SUBMITTED (user approved: "ㅇㅇ SP=8로 제출")
+
+- Image `aisc2627:cand57` (sha256:36e90edf…), manifest sha256:d39d146f…, single-platform docker v2 (linux/amd64).
+- = v0.15.0 code (cand54) with build-arg defaults `AISC_PRUNE_DEFAULT=0` (no prompt selection: every request sees its
+  complete prompt) and `AISC_ATTN_SP_DEFAULT=8` (sampled far-context prefill attention; prompts >= 32k tokens; first
+  1024 / last 4352 tokens, last 4096 prompt rows and all decode steps dense). Other build args as cand54.
+- Expected (local calibration): ~1.3 x v0.13.0's capacity; latency criterion at the boundary (99 % on time at 10 %
+  more load than k=1), multiple-choice flips ~1 % (near ties). Estimated chance of passing both: ~20 - 30 %. The mail
+  will tell (a) the share on time at ~1.3 x capacity, (b) whether ~1 % near-tie flips pass the per-request floor.
