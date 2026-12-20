@@ -789,10 +789,10 @@ def register():
         from . import dce
         dce.enable()
         _log("patch enabled: AISC_DCE (last-layer margin %s)", os.environ.get("AISC_DCE_L31", "0"))
-    if os.environ.get("AISC_FILL") is not None and os.environ.get("AISC_DCE") == "1":  # experimental, not shipped
+    if int(os.environ.get("AISC_FILL", "0") or 0) > 0 and os.environ.get("AISC_DCE") == "1":  # late-layer fill (cand61)
         from . import latefill
         latefill.enable()
-        _log("patch enabled: AISC_FILL (experimental late-layer fill; S=%s)", os.environ.get("AISC_FILL"))
+        _log("patch enabled: AISC_FILL (late-layer fill; S=%s, head %s)", os.environ.get("AISC_FILL"), os.environ.get("AISC_FILL_HEAD", "2304"))
     if os.environ.get("AISC_DCE_MTP_TAIL") == "1":  # experimental (exact): skip the MTP head's dead tail on draft-less prefill
         from . import mtptail
         mtptail.enable()

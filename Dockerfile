@@ -55,6 +55,11 @@ ENV AISC_ATTN_WIN=${AISC_ATTN_WIN_DEFAULT}
 # only; the first 1024 and the last 4352 tokens, the last 4096 prompt rows and all decode steps stay dense.
 ARG AISC_ATTN_SP_DEFAULT=0
 ENV AISC_ATTN_SP=${AISC_ATTN_SP_DEFAULT}
+# cand61: late-layer fill (AISC_FILL_DEFAULT=<first skipped layer>, 0 = off): prefill chunks that start >= 2304 tokens
+# into the prompt and end >= 4096 tokens before its end skip the MLP and attention read-out of layers >= S
+# (token-wise dynamic compute, allowed 12-18); K/V and recurrent states are still written in every layer.
+ARG AISC_FILL_DEFAULT=0
+ENV AISC_FILL=${AISC_FILL_DEFAULT}
 # cand14: per-request TPOT budget in the scheduler (AISC_C14_DEFAULT=1)
 ARG AISC_C14_DEFAULT=0
 ENV AISC_TPOT_GUARD=${AISC_C14_DEFAULT}

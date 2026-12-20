@@ -10,7 +10,10 @@ tokens and every generated token run all layers.
 Phase 1 (this file): skips the MLP of layers >= S for the fill rows, and (through dce.FILL) the attention kernel
 of attention layers >= S. The linear-attention core and the q/k/v/o projections still run for all rows.
 Outputs change (approximation): the accuracy rule decides. Needs AISC_DCE=1. With AISC_LAB_MODE_FILE the mode word
-"fill<S>" selects S per request (no word = off). Any error disables the path for good.
+"fill<S>" selects S per request (no word = off). An error in the per-step metadata hook disables the path for good;
+the layer forward itself has no fallback (it mutates the recurrent state, so it cannot be re-run).
+cand61 (2026-12-20): a chunk that starts before AISC_FILL_HEAD (2304) runs all layers, so the beginning of a prompt
+(an instruction placed before the document) keeps every layer, like its end (the last AISC_FILL_MARGIN tokens).
 """
 import os
 
@@ -24,8 +27,9 @@ def enable():
 
     from . import dce
 
-    S_ENV = int(os.environ.get("AISC_FILL", "0"))
+    S_ENV = int(os.environ.get("AISC_FILL", "0") or 0)
     MARGIN = int(os.environ.get("AISC_FILL_MARGIN", "4096"))
+    HEAD = int(os.environ.get("AISC_FILL_HEAD", "2304"))       # chunks starting before this position run all layers
     st = {"q": 0, "n": 0, "S": 0, "uses": 0, "broken": False, "layers": 0}
 
     def split():
@@ -51,7 +55,7 @@ def enable():
                 r = common_attn_metadata.num_reqs - 1                    # prefills are at the back of the batch
                 npages = int(self.paged_kv_indptr.np[r + 1] - self.paged_kv_indptr.np[r])
                 L = (npages - 1) * self.page_size + int(self.paged_kv_last_page_len.np[r])
-                if dce.REMAINING.get(L, 0) >= MARGIN:
+                if dce.REMAINING.get(L, 0) >= MARGIN and L - md.num_prefill_tokens >= HEAD:
                     st["q"], st["n"], st["S"] = md.num_prefill_tokens, common_attn_metadata.num_actual_tokens, S
                     dce.FILL["S"] = S
         except Exception as e:  # noqa: BLE001

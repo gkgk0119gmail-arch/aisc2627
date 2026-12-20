@@ -3840,3 +3840,95 @@ stages the mean accuracy fell to ~5 % of the reference" ("model accuracy itself"
 - Expected from local runs: latency as v0.16.0 (which met the latency criterion on every evaluated request);
   per-request floor misses 1.1 - 1.7 % of book requests (two near-tie next-sentence flips, one looping summary at
   k=1). Pass not guaranteed: the required share of requests above the floor is unknown.
+- 2026-12-20 07:17: public leaderboard (updated 07:00:40 KST) lists **YunS at rank 29 of 30** - v0.17.0 is the
+  team's first passing submission (none of v0.13.0 - v0.16.0 was listed). The mail with the req/s has not been
+  read yet. Next: speed without changing answers; any change keeps the guard off and the outputs of cand58.
+
+## 2026-12-20 13:27 - 14:01: cand59 = v0.14.0 settings with the guard off (`c59_k1`)
+
+Rules read 12-20: the final result is the LAST submission (12-18); token-wise dynamic compute (mid-layer eviction,
+MLP skipping) allowed since 12-18. cand59 (sha256:d3e40236...) = HEAD code, AISC_PRUNE=0.33 (all tasks, sal),
+AISC_RECHECK=0.3, AISC_LOOPGUARD_ON=0, AISC_ATTN_SP=0 - i.e. v0.14.0 (0.058 req/s, latency passed, ~30 % per-request
+floor) minus the guard that failed v0.16.0.
+
+`c59_k1`: 0 errors, 0 tracebacks, 1661 s x 1340 MHz = 2.23 G-cycles (cand58 2.77 - 3.19), ttft/est p50 0.74,
+max 4.21 (cand58 6.7 - 7.2), TPOT p50 124 / max 188 ms (cand58 ~50 / 155), acc 0.874 = 1.015 x `bk_c37_k1`,
+0 requests below 0.6 x. As before, the local sample tasks are those the selection was tuned on, so the
+per-request floor on hidden tasks is not predicted by this run. Independent reviewer agent asked for a verdict
+(user's instruction: every candidate is judged by a separate reviewer from the submission history).
+Note: latefill (MLP skip of far rows in layers >= S) was built and rejected on 12-07 (S=20: 1 of 5 summaries
+collapsed into a loop; -14 % prefill at S=24, -22 % at S=20).
+- InfiniteBench check of cand59 as shipped (`results/iblab/fullsrv_c59.jsonl`, 123 requests, 0 errors, 907 s), as the
+  reviewer agent asked: MC 3 / 47 below 0.6 x (6.4 %), QA **21 / 76 (27.6 %)**, while the two exact runs full_a /
+  full_c differ by 0 / 123. Reviewer (re-checked the jsonl): 9 QA answers lost against 1 gained (gold string in
+  the output: 28 vs 36 of 76; e.g. "Cyprus" -> "not named", "Nigeria" -> "Africa"), the rest verbosity. Verdict:
+  **do not submit cand59** (pass chance ~5 %); task-dependent selection breaks whole-book fact questions; v0.14.0
+  very likely failed from guard and selection together. Speed must come from approximations shared by all
+  requests of a book (like the sparse prefill) or exact speed-ups.
+- Calibration: the same InfiniteBench check on cand58 (= v0.17.0, passed the evaluation; `fullsrv_c58.jsonl`,
+  0 errors, 1309 s): MC 0 / 47 below 0.6 x, QA 4 / 76 vs full_a and 6 / 76 vs full_c (5 - 8 %), 46 / 47 MC outputs
+  identical. So this profile was tolerated by the evaluation; cand59's (MC 3 / 47, QA 21 / 76) is far outside it.
+  Gate for new candidates: no worse than cand58 on this set and on the book benchmark.
+
+## 2026-12-20 14:52 - 15:57: cand60 = cand58 + late-layer fill S=24 (`AISC_FILL=24`)
+
+Image `aisc2627:cand60` (sha256:a7c5f2c4..., test image `FROM cand58` + `ENV AISC_FILL=24`; MLP and attention
+read-out of layers >= 24 skipped for prefill rows >= 4096 tokens before the prompt end; log confirms fill and
+sparse SP=8 both active).
+
+| | cand58 (v0.17.0, passed) | cand60 |
+|---|---|---|
+| InfiniteBench MC below 0.6x (vs full_a / full_c) | 0 / 0 of 47 | 0 / 0 of 47 |
+| InfiniteBench QA below 0.6x | 4 / 6 of 76 | 7 / 8 of 76 |
+| InfiniteBench QA mean vs full_a | 97.5 % | 104.6 % |
+| InfiniteBench run time (3 concurrent) | 1309 s | 1142 s (-13 %) |
+| book k=1: G-cycles | 3.09 / 3.12 | 2.71 (-12 %) |
+| book k=1: ttft/est max, <=6x | 6.75 / 7.16, 91 / 87 % | 5.25, 100 % |
+| book k=1: below 0.6x vs bk_c37_k1 | 3 / 3 | 2 (next/141/2, sum/14/0 loop 0.08) |
+| book k=1: loops | sum/14/0 | sum/14/0 |
+
+0 errors, 0 tracebacks, peak 22,173 MiB. Sent to a fresh reviewer agent.
+- Reviewer verdict on cand60 (fresh agent): pass chance ~50 - 60 % vs ~75 % for cand58; extra rule risk 20 - 35 %
+  (the 12-19 Q&A item describing exactly this method is unanswered; position-only skipping might be read as layer
+  pruning). Worse tail: 4 blank answers changed (one entity swap "Benji" for "Kingsguard"), QA misses include real
+  fact changes (names, a date) where cand58's are mostly verbosity. Expected 0.051 - 0.054 req/s if valid. Submit
+  only as an experiment, never leave it as the last submission without a Q&A "yes" and a pass mail. Asked for:
+  86-summary collapse test, instruction-before-document probe, a real build-arg image.
+- **cand61** (sha256:0c02f720...) = cand58 build args + new `AISC_FILL_DEFAULT=24` (Dockerfile ARG). latefill.py:
+  enabled only for a positive S; chunks starting before `AISC_FILL_HEAD` (2304) run all layers (an instruction
+  placed before the document keeps every layer); docstring corrected (the layer forward has no fallback).
+  Queued (`scratchpad/chain_c61.sh`): 86 summaries alone on cand61, then on cand58 (`results/iblab/fullsum_*`).
+- `c60_k1b` (repeat, 16:00 - 16:40): 0 errors, 2222 s x 1183 MHz = 2.63 G-cycles, ttft/est max 5.31 (100 % <= 6x),
+  TPOT max 128 ms; below 0.6x vs bk_c37_k1: 3, all next-sentence (51/0, 48/2, 141/2; 48/2 new), no summary loop
+  (book 14 fine this time). Q&A 12-20 17:29: both 12-19 questions on token-wise skipping still unanswered.
+- 86 summaries alone (`scratchpad/reqs_sum86.pkl`, max_tokens 1200, 3 concurrent, complete prompts; references =
+  exact images' summaries in `c10_all86_k3`, `c11_all86_k3`, `c10_all86_k2.2`, `c11_all86_k2.2`, floor vs their min):
+
+  | | mean | loops (40-char block >= 5x) | below 0.6x | run time |
+  |---|---|---|---|---|
+  | cand58 (`fullsum_c58`) | 0.3415 | 3: books 1 (0.08), 56 (0.06), 79 (0.19) | 1 (book 1) | 6805 s |
+  | cand61 (`fullsum_c61`) | 0.3423 | 4: books 12 (0.15), 56 (0.07), 102 (0.09), 112 (0.14) | 3 (12, 102, 112) | 6364 s |
+
+  Book 56's exact references are low too (not below the floor). Sent to a fresh reviewer agent.
+- Reviewer verdict on cand61 (fresh agent): pass ~50 - 60 % vs ~70 - 80 % for a cand58 re-run, rule risk 15 - 25 %
+  (eviction-class methods explicitly allowed 12-18; the 12-19 question on exactly this method unanswered). Exact
+  runs loop on the same books (54, 56 always, 79 mostly); cand61 adds 3 new loops, cand58 1 - not significant at
+  this size. Recommendation for 12-21: submit cand61 as an experiment only if the shipped image passes a k=1 book
+  run (0 errors, <= 3 below the floor); otherwise re-submit cand58 (measures its evaluation variance). Never leave
+  cand61 as the last submission without a Q&A yes and a pass mail. Gate run `c61_k1` started.
+- Gate `c61_k1` (shipped cand61 image, 20:33 - 21:14): **passed** - 0 errors, 0 tracebacks, fill active, peak
+  22,156 MiB, 2231 s x 1172 MHz = 2.61 G-cycles (cand58 3.09 / 3.12), ttft/est max 5.46 (100 % <= 6x), TPOT max
+  144 ms; 2 below 0.6x vs bk_c37_k1 (next/51/0, next/141/2 - both known), no summary below the floor.
+- Repeat of the 86 summaries on cand61 (`fullsum_c61b`): identical to the first run (same loops 12, 56, 102, 112;
+  same 3 below the floor) - same order and concurrency give the same batches, so the run is deterministic and a
+  plain repeat measures nothing; the cand58 repeat was stopped. `ib_lab.py` got `SEED=<n>` (shuffled order);
+  `chain_sum3.sh` runs both images with SEED=7 (`fullsum_c61s7`, `fullsum_c58s7`).
+
+## 2026-12-21 00:42: v0.18.0 = cand61 pushed (user: "ㅇㅇ cand61 제출해")
+
+- Image `aisc2627:cand61` (sha256:0c02f720...) = cand58 build args + `AISC_FILL_DEFAULT=24`; patch code in the image
+  checked identical to this commit (md5 of latefill.py / __init__.py). Tag pushed 00:42:48 KST, manifest digest
+  sha256:98768b45..., single-platform docker v2 manifest; release v0.18.0 created 00:43:07 KST.
+- An experiment, not a final candidate: reviewer pass estimate 50 - 60 % (cand58 re-run 70 - 80 %), rule risk
+  15 - 25 % (12-19 Q&A on this method unanswered). Not to be left as the last submission without a pass mail and a
+  Q&A yes. If it fails, the next slot re-submits cand58 or a better validated candidate.
