@@ -3932,3 +3932,48 @@ sparse SP=8 both active).
 - An experiment, not a final candidate: reviewer pass estimate 50 - 60 % (cand58 re-run 70 - 80 %), rule risk
   15 - 25 % (12-19 Q&A on this method unanswered). Not to be left as the last submission without a pass mail and a
   Q&A yes. If it fails, the next slot re-submits cand58 or a better validated candidate.
+- 86 summaries in shuffled order (SEED=7; 23:27 - 02:59): cand61 `fullsum_c61s7` mean 0.3452, loops on books 52, 56,
+  22, below the floor 2 (52, 22); cand58 `fullsum_c58s7` mean 0.3412, loops 42, 79, 140, 56, below 2 (42, 140).
+  Over both orders: below the floor cand61 5 / 172, cand58 3 / 172; the looping books change with the order for
+  both images (each run hits other books) - the late fill adds no clear loop excess. Summaries below the floor
+  are ~2 - 3 % for both, and cand58 passed the evaluation with that.
+
+## 2026-12-21 03:45 - 06:20: cand62 = cand61 with S=20 (`AISC_FILL_DEFAULT=20`, sha256:261f78e4...)
+
+| | cand58 | cand61 (S=24) | cand62 (S=20) |
+|---|---|---|---|
+| InfiniteBench MC below 0.6x (cand61 column = cand60 data, no head exemption) | 0 / 47 | 0 / 47 (cand60) | 0 / 47 |
+| InfiniteBench QA below 0.6x (full_a) | 4 / 76 | 7 / 76 (cand60) | 8 / 76, QA mean 88 % |
+| book k=1 G-cycles | 3.09 / 3.12 | 2.61 | 2.54 (2002 s x 1268 MHz) |
+| book k=1 ttft/est max | 6.75 / 7.16 | 5.46 | 4.65 |
+| book k=1 below 0.6x | 3 / 3 | 2 | 3 (next 48/2, 141/2, sum 40/0); summaries 0.926 x |
+| 86 summaries: mean, loops, below the floor | 0.3415, 3, 1 | 0.3423, 4, 3 | **0.332, 6, 5** (books 1, 4, 12, 48, 139) |
+
+S=20 repeats the 12-07 finding: summaries degrade (mean -3 %, 5 of 86 below the floor). Sent to a reviewer agent.
+- Reviewer verdict on cand62: **reject S=20** - ~3 % over S=24 (within run noise) for about twice the summary
+  failures (5 / 86, Fisher p ~ 0.08 vs cand58) and real fact losses on InfiniteBench QA (gold present 30 / 76 vs
+  35 - 36); pass ~25 - 35 %. Keep S=24 only if the v0.18.0 mail shows a pass at >= ~0.051 req/s; 12-22: if it
+  passes, re-submit cand61 (measure its evaluation variance) or another candidate through the same gates; if it
+  fails, re-submit cand58 and drop late fill at every S. Note: the cand61 InfiniteBench column above is cand60's
+  data; shipped cand61 on InfiniteBench queued (`fullsrv_c61`).
+- Shipped cand61 on InfiniteBench (`fullsrv_c61`, 06:50 - 07:09): 0 errors, MC 0 / 47 below 0.6x, QA 8 / 76 (full_a)
+  and 9 / 76 (full_c), QA mean 105 %; cand58 4 / 6, cand60 7 / 8.
+- 07:45: leaderboard (regenerated 06:38 KST) lists **YunS at rank 30**, above "Cache Me If You Can", which ranked
+  above our 0.0492 before -> our best rose, i.e. v0.18.0 very likely passed with a higher score (mail not yet read).
+
+### 12-21 21:39 KST: Q&A answers on token-wise skipping
+- 12-19 question (skip some in-layer ops token-wise during prefill): answered "토큰별 동적 연산 최적화에 해당하므로 허용합니다", provided the original weights and static structure are kept. latefill (cand61 / v0.18.0) is therefore covered by an explicit ruling.
+- 12-19 three-part question: all three allowed within the rules.
+- Eval CPU: no core limit or affinity; nodes are independent.
+- v0.18.0 result mail has not been pasted yet; leaderboard (21:36) does not list YunS in the top 30.
+- 12-21 21:43 Q&A: only the final (last) submission counts; if it fails accuracy or SLO, the final result is Fail (no fallback to an earlier pass).
+
+## 2026-12-21 06:36 (pasted 12-22 00:40): v0.18.0 result mail
+- v0.18.0 = cand61: **평가 완료, 0.0499 req/s**, new team best (v0.17.0 was 0.0492, +1.4 %). The next team up (레거시끼얹는중) is at 0.0501.
+- The mail gives no pass percentages; a "평가 완료" score that becomes the new best means a valid pass (same format as v0.17.0).
+- Latefill S=24 therefore passed the hidden evaluation once, and the Q&A of 12-21 explicitly allows it. The gain is below the ~0.051 the reviewer set as the bar to keep S=24.
+
+## 2026-12-22 01:14: v0.19.0 = cand61 re-submitted unchanged (user: "어 너가 ㄱㅊ다고 생각하는거 승인함 제출하셈")
+- Reviewer verdict (fresh agent): push cand61 again, unchanged. Its +1.4 % gain in the evaluation may be noise, since the evaluation's run-to-run variance has never been measured. Two passes would make it a safe final. cand62 is not worth a slot (about +0.3 % expected, worse summaries). The "≥ 0.051" bar is replaced by "choose the final by the number of evaluated passes".
+- Same image and manifest digest as v0.18.0 (sha256:98768b45..., single-platform docker v2). Tag pushed 01:14:18 KST; release v0.19.0 created 01:14:35 KST.
+- Plan for 12-23: if cand61 passes within about ±1 %, it becomes the default final, and further slots go only to candidates with a large local speed-up (≥ 25-30 % less work) that pass the same gates. If it fails or moves by more than about 2 %, re-submit cand58 to measure its variance. The last two slots (01-01 and 01-02) are reserved for the chosen final image.
