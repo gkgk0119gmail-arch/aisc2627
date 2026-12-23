@@ -3977,3 +3977,60 @@ S=20 repeats the 12-07 finding: summaries degrade (mean -3 %, 5 of 86 below the 
 - Reviewer verdict (fresh agent): push cand61 again, unchanged. Its +1.4 % gain in the evaluation may be noise, since the evaluation's run-to-run variance has never been measured. Two passes would make it a safe final. cand62 is not worth a slot (about +0.3 % expected, worse summaries). The "≥ 0.051" bar is replaced by "choose the final by the number of evaluated passes".
 - Same image and manifest digest as v0.18.0 (sha256:98768b45..., single-platform docker v2). Tag pushed 01:14:18 KST; release v0.19.0 created 01:14:35 KST.
 - Plan for 12-23: if cand61 passes within about ±1 %, it becomes the default final, and further slots go only to candidates with a large local speed-up (≥ 25-30 % less work) that pass the same gates. If it fails or moves by more than about 2 %, re-submit cand58 to measure its variance. The last two slots (01-01 and 01-02) are reserved for the chosen final image.
+
+## 2026-12-22 07:53 (pasted 12:35): v0.19.0 result mail
+- v0.19.0 = cand61 re-run (same digest as v0.18.0): **평가 완료, 0.0497 req/s** (team best stays 0.0499; next team up 0.0501).
+- cand61 has passed twice: 0.0499 and 0.0497 (-0.4 %). So the evaluation's run-to-run variance is about 0.4 %, and cand58 → cand61 (0.0492 → ~0.0498, +1.2 %) is a real but small gain.
+- Per the reviewer's plan, cand61 is the default final. Further slots only for candidates with a large local work reduction (≥ 25-30 %) that pass the same gates; 01-01 / 01-02 reserved for the final image.
+
+## 2026-12-22 13:30: where the evaluation score is lost (tail of `c61_k1`)
+- The organizers' client is open-loop (Poisson arrivals): req/s = N / (last done - start). The arrival span is fixed, so only the backlog left at the end of loaded stages counts. That is why an 11 % local work reduction (cand58 → cand61) showed up as only +1.2 % in the evaluation.
+- In `c61_k1` (server.log, 12:03 - 12:14, 35 requests still waiting) the drain is strictly serial, one book at a time, about 95 s per book:
+  - prefill of the next book runs alone (~55 s);
+  - the summary decode then runs alone (R = 1, ~23 tok/s, ~40 s) with KV at 50 - 80 %, so the next book (100 - 190k tokens) does not fit beside it;
+  - the siblings follow from the prefix cache.
+  The same effect was measured on 12-07: 16 % of the S2 time was single-stream decode with the next book blocked. Soft admission (12-07) only helps when the next book fits, so it did not help here.
+- Idea, a "different kind" of speedup: **prefill ahead into the host cache**.
+  - While a summary decodes, prefill the next book chunk by chunk, write its K/V blocks to the host KV offload (191 GiB) and free them on the GPU.
+  - Only the blocks the sparse far-context prefill reads stay resident: head 1024, recent 4352 + margin, and the sampled far blocks.
+  - When the decode ends, reload the book (~3 GiB at fp8 for 190k tokens, well under a second over PCIe) and continue.
+  - If prefill and decode overlap fully, this saves up to ~40 % of every serial drain cycle.
+  - Open questions:
+    - the stride-8 sampling phase rotates (`st["uses"] % SP`), so the far blocks read change from chunk to chunk;
+    - the vLLM 0.34 offload connector API;
+    - GDN recurrent state checkpoints;
+    - TTFT accounting.
+  - Outputs stay identical to cand61 if the same blocks are read.
+- Earlier attempts at the same serial drain:
+  - softadmit (12-07): the next book is admitted while it partly fits; 0 ± 1 % in S2.
+  - mixstep: a prefill chunk rides along every decode step.
+  - cpuattn (12-16): the decode attention of finished prompts runs on the CPU over the host KV, so the book leaves the GPU pool. Exact, but no gain on the local 18 threads, and summary TPOT rose to 227 - 348 ms (6×), which is risky against a limit of 10× the baseline TPOT.
+  - New fact (Q&A 12-21): the evaluation container has no CPU core limit. cpuattn could be faster there, but the TPOT risk cannot be measured locally.
+- Prefill-ahead keeps the decode on the GPU, so TPOT behaves as in the normal overlap regime that has already passed. It differs from softadmit in that the next book no longer has to fit.
+- Next step: feasibility check in vLLM 0.34 (offload connector store/free/reload of a running prefill, and which far blocks the stride-8 sampling reads per chunk).
+- Feasibility agent verdict (12-22 14:00):
+  - **Prefill-ahead is not worth building.** It would take 6 - 8 days, and the expected gain is ~1 - 2 % of the score.
+  - A summary needs ~540 decode steps, but a book prefill has only ~87 chunk steps for them to ride on.
+  - A decode row riding on a prefill step saves only the shared weight read (15 - 29 ms of 56 ms, mixstep 12-16).
+  - attn_seg samples per token, so every chunk reads every far block. Freeing them would need a compact copy or block sampling, and either changes the outputs.
+  - Re-admission from the host store fails because GDN states are kept only at the prompt end and the junction.
+  - My 40 % estimate wrongly assumed the decode would run for free alongside the prefill. Dropped.
+- Consequence: exact scheduling levers are exhausted at the 1 - 2 % level. A top-10 score needs an approximation that cuts the work of every request by about 25 %, as prompt selection does (cand59: 2.23 vs 2.77 - 3.19 G-cycles).
+
+## 2026-12-22 14:30: reviewer on the experiment slots; cand63 built
+- Reviewer (fresh agent): **12-23 = cand59 unchanged, as a measurement**. Rationale:
+  - all three guard images failed the per-request floor at similar rates (30 / 35 / 33 %), so the evaluations neither convict nor clear selection;
+  - the only evidence against selection is InfiniteBench QA;
+  - estimated pass 10 - 25 %; 0.055 - 0.058 req/s if it passes;
+  - it cannot affect the final.
+  - If it fails, the reported pass share decides: ≥ 85 % → build a milder selection; < ~75 % → selection is dead.
+  - A risky image may become the final only with ≥ 2 (ideally 3) passes of the same digest; otherwise the final stays cand61.
+- cand63 (sha256:91a396c9...) = cand61 + AISC_PRUNE=0.5 (all tasks, sal) + AISC_RECHECK=0.3. The AISC env differs from cand61 only in PRUNE / PRUNE_ONLY / RECHECK. Gates started (`scratchpad/chain_c63.sh`, log `results/chain_c63.log`): InfiniteBench `fullsrv_c63` → book `c63_k1` → 86 summaries `fullsum_c63`.
+- `fullsrv_c63` (InfiniteBench, 14:3x - 14:56): MC 1 / 47 below 0.6x, **QA 12 / 76 (15.8 %)** against both references. For comparison: cand58 4 - 6, cand61 8 - 9, cand59 21. So halving the selection (0.33 → 0.5 kept) roughly halves the QA damage, but cand63 still **fails the gate** "no worse than cand58". The chain continues (book k=1, 86 summaries) for data. cand63 is not a 12-24 candidate unless cand59's evaluation result says the hidden tasks tolerate selection.
+- `c63_k1` (book k=1): 0 errors, 2076 s (cand61 `c61_k1` 2230 s), acc 1.009 x bk_c37, **0 below the floor**, ttft/est max 7.25, TPOT p50 150 / max 193 ms. Sample tasks tolerate selection as before; InfiniteBench QA does not. 86 summaries `fullsum_c63` running.
+- `fullsum_c63` (86 summaries alone): 0 errors, **0 / 86 below 0.6x** vs `fullsum_c61`, mean 0.354 vs 0.342 (103 %), run **4682 s vs 6364 s for cand61 (-26 %)**. So cand63 passes the book and summary gates and fails only InfiniteBench QA (12 / 76 vs 4 - 9). Whether that matters depends on the hidden tasks, which the cand59 evaluation would measure.
+- `fullsum_c63s7` (shuffled order): lost. The machine or session restarted during the run (no container, no output). The scheduled 12-23 00:03 push of cand59 never ran for the same reason, so the 12-23 slot went unused.
+
+## 2026-12-24 00:18: v0.20.0 = cand61 again (user: "제일 성능 높은걸로 제출해")
+- The user stopped the cand59 push and asked for the best-performing image, so the image with the highest evaluated score went out: cand61 (0.0499 / 0.0497), same digest sha256:98768b45... Tag pushed 00:18:16 KST, release v0.20.0 at 00:18:38 KST. This is cand61's third evaluation.
+- User, right after: a top-10 rank is required; I am to decide, check the Q&A and the leaderboard, and implement whatever makes it possible.
